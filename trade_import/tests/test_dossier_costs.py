@@ -1025,7 +1025,7 @@ class TestVoucherLedger(CostTestCase):
 		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
 		self.assertEqual(
 			[(t.description, flt(t.amount)) for t in voucher.taxes],
-			[("Fret international, Droits de douane", -167.5)],
+			[("Droits de douane, Fret international", -167.5)],
 		)
 		voucher.submit()
 		dossier.reload()

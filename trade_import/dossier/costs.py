@@ -427,7 +427,7 @@ def _merge_negative_charges(charges: list[tuple], precision: int) -> list[tuple]
 	total = flt(sum(amount for _type, _account, amount in charges), precision)
 	if total >= 0 or len(charges) < 2 or len({account for _type, account, _amount in charges}) != 1:
 		return charges
-	description = ", ".join(dict.fromkeys(type_frais for type_frais, _account, _amount in charges))
+	description = ", ".join(sorted({type_frais for type_frais, _account, _amount in charges}))
 	return [(description, charges[0][1], total)]
 
 
