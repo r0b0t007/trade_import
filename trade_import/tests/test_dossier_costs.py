@@ -96,6 +96,10 @@ class CostTestCase(DossierTestCase):
 		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 1)  # no commit
 		frappe.clear_document_cache("Buying Settings", "Buying Settings")
 		self.addCleanup(self._restore_multiple_items, previous)
+		# the tests change Items and the Company through the database; the rollback does not reach the cache
+		self.addCleanup(frappe.clear_document_cache, "Item", self.item_code)
+		self.addCleanup(frappe.clear_document_cache, "Item", "_Test DI Freight")
+		self.addCleanup(frappe.clear_document_cache, "Company", self.company)
 		self.forwarder = make_supplier("_Test DI Forwarder", self.company_currency)
 		if not frappe.db.exists("Item", "_Test DI Freight"):
 			frappe.get_doc(
@@ -154,6 +158,25 @@ class CostTestCase(DossierTestCase):
 		if submit:
 			invoice.submit()
 		return invoice
+
+	def make_account(self, name, root_type="Expense"):
+		"""A leaf account of the test company under a group of the given root type."""
+		abbr = frappe.get_cached_value("Company", self.company, "abbr")
+		full_name = f"{name} - {abbr}"
+		if not frappe.db.exists("Account", full_name):
+			parent = frappe.db.get_value(
+				"Account", {"company": self.company, "root_type": root_type, "is_group": 1}, "name"
+			)
+			frappe.get_doc(
+				{
+					"doctype": "Account",
+					"account_name": name,
+					"parent_account": parent,
+					"company": self.company,
+				}
+			).insert(ignore_permissions=True)
+		self.addCleanup(frappe.clear_document_cache, "Account", full_name)
+		return full_name
 
 	def credit_note(self, invoice, share=1.0, only=None):
 		"""A submitted supplier credit note for a share of the invoice (of one cost type if `only`)."""
@@ -556,13 +579,9 @@ class TestCreditNotes(CostTestCase):
 		self.assertEqual(flt(voucher.items[0].applicable_charges), 100)
 		self.assertEqual(json.loads(voucher.avoirs_frais), [credit.name])
 		self.assertEqual(sum(flt(v.amount) for v in voucher.vendor_invoices), 200)
-
-	def test_a_negative_voucher_with_several_charge_rows_is_refused(self):
-		dossier = self.weighted_dossier()
-		invoice, _ = self.posted_voucher(dossier, ("Fret international", 400), ("Droits de douane", 270))
-		self.credit_note(invoice, 0.25)  # both lines come back: two charge rows, negative total
-		with self.assertRaisesRegex(frappe.ValidationError, "plusieurs lignes de frais"):
-			costs.create_voucher(dossier.name)
+		voucher.submit()
+		dossier.reload()
+		self.assertEqual((dossier.couts_finalises, dossier.status), (1, "Coûts finalisés"))
 
 	def test_a_credit_note_that_takes_back_more_than_an_item_was_charged_is_refused(self):
 		dossier = self.two_item_dossier()
@@ -576,6 +595,65 @@ class TestCreditNotes(CostTestCase):
 		dossier.save()
 		self.credit_note(invoice, 1.0)  # 400 on the first item, which only carries 200
 		with self.assertRaisesRegex(frappe.ValidationError, "dépassent"):
+			costs.create_voucher(dossier.name)
+
+	def test_a_covered_credit_note_cannot_be_cancelled(self):
+		dossier = self.weighted_dossier()
+		invoice, _ = self.posted_voucher(dossier, ("Fret international", 400))
+		credit = self.credit_note(invoice, 0.25)
+		second = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		second.submit()
+		with self.assertRaisesRegex(frappe.ValidationError, "pris en compte par le bon"):
+			credit.cancel()
+		second.cancel()
+		credit.reload()
+		credit.cancel()
+		self.assertEqual(credit.docstatus, 2)
+
+	def test_a_credit_note_of_another_dossier_is_refused(self):
+		from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+		dossier = self.weighted_dossier()
+		other = self.dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		credit = make_return_doc("Purchase Invoice", invoice.name)
+		credit.bill_no = "_TEST-DI-RET"
+		credit.dossier_importation = other.name
+		with self.assertRaisesRegex(frappe.ValidationError, "retourne"):
+			credit.insert()
+
+	def test_a_total_of_zero_is_refused(self):
+		dossier = self.weighted_dossier()
+		invoice, _ = self.posted_voucher(dossier, ("Fret international", 400))
+		self.credit_note(invoice, 0.25)  # -100
+		self.cost_invoice(dossier, ("Fret international", 100))  # +100 of the same type and account
+		with self.assertRaisesRegex(frappe.ValidationError, "s'annulent"):
+			costs.create_voucher(dossier.name)
+
+	def test_a_negative_share_under_a_positive_total_is_refused(self):
+		dossier = self.two_item_dossier()
+		invoice, _ = self.posted_voucher(dossier, ("Fret international", 400))  # 200 on each item
+		self.cost_invoice(dossier, ("Droits de douane", 120))
+		self.credit_note(invoice, 0.25, only="Fret international")  # -100: -50 on each item by weight
+		dossier.reload()
+		first, second = (row.purchase_receipt_item for row in dossier.receptions)
+		duty = next(row for row in dossier.frais if row.type_frais == "Droits de douane")
+		duty.methode = "Pourcentage"
+		duty.repartition = frappe.as_json({first: 100, second: 0})  # +120 on the first item only
+		dossier.save()
+		# total +20, but the second item would get -50: ours comes before ERPNext's own check
+		with self.assertRaisesRegex(frappe.ValidationError, "part négative"):
+			costs.create_voucher(dossier.name)
+
+	def test_a_negative_voucher_over_several_accounts_is_refused(self):
+		dossier = self.weighted_dossier()
+		freight_account = self.make_account("_Test DI Freight Expense")
+		duty_account = self.make_account("_Test DI Duty Expense")
+		invoice, _ = self.posted_voucher(
+			dossier, ("Fret international", 400, freight_account), ("Droits de douane", 270, duty_account)
+		)
+		self.credit_note(invoice, 0.25)
+		with self.assertRaisesRegex(frappe.ValidationError, "plusieurs comptes"):
 			costs.create_voucher(dossier.name)
 
 
@@ -642,6 +720,7 @@ class TestVoucherGuards(CostTestCase):
 		for name in api.create_receipts(dossier.name):
 			frappe.get_doc("Purchase Receipt", name).submit()
 		frappe.db.set_value("Item", "_Test DI Item B", "is_stock_item", 1 if second_is_stock else 0)
+		self.addCleanup(frappe.clear_document_cache, "Item", "_Test DI Item B")
 		frappe.clear_document_cache("Item", "_Test DI Item B")
 		dossier.reload()
 		return dossier
@@ -690,6 +769,61 @@ class TestVoucherGuards(CostTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "article de service"):
 			self.cost_invoice(dossier, ("Fret international", 400))
 
+	def test_a_cost_line_cannot_use_an_asset_account(self):
+		dossier = self.weighted_dossier()
+		transit = self.make_account("_Test DI Transit", root_type="Asset")  # a TVA "transitoire" stand-in
+		with self.assertRaisesRegex(frappe.ValidationError, "compte de charges"):
+			self.cost_invoice(dossier, ("Fret international", 400, transit))
+
+	def test_a_cost_line_on_an_expense_account_is_accepted(self):
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400, self.make_account("_Test DI Cost")))
+		self.assertEqual(invoice.docstatus, 1)
+		self.cost_invoice(dossier, ("Assurance", 10))  # the company's own expense account too
+
+	def test_a_cost_invoice_on_a_closed_dossier_is_refused(self):
+		dossier = self.weighted_dossier()
+		draft = self.cost_invoice(dossier, ("Fret international", 400), submit=False)
+		frappe.db.set_value("Dossier Importation", dossier.name, "status", "Clôturé")
+		with self.assertRaisesRegex(frappe.ValidationError, "clôturé"):
+			draft.submit()
+		with self.assertRaisesRegex(frappe.ValidationError, "clôturé"):
+			self.cost_invoice(dossier, ("Assurance", 10))
+
+	def test_vouchers_are_cancelled_newest_first(self):
+		dossier = self.weighted_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		first = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		first.submit()
+		self.cost_invoice(dossier, ("Assurance", 50))
+		second = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		second.submit()
+		first.reload()
+		with self.assertRaisesRegex(frappe.ValidationError, "plus récent"):
+			first.cancel()
+		second.cancel()
+		first.reload()
+		first.cancel()
+		self.assertEqual(first.docstatus, 2)
+
+	def test_the_dossier_of_a_submitted_voucher_cannot_change(self):
+		dossier = self.weighted_dossier()
+		other = self.dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		voucher.submit()
+		voucher.dossier_importation = other.name
+		with self.assertRaises(frappe.ValidationError):
+			voucher.save()
+
+	def test_a_broken_credit_note_list_gets_a_french_message(self):
+		dossier = self.weighted_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		voucher.avoirs_frais = "{pas du json"
+		with self.assertRaisesRegex(frappe.ValidationError, "liste valide"):
+			voucher.save()
+
 
 class TestVoucherLedger(CostTestCase):
 	GOODS = 2700
@@ -698,6 +832,10 @@ class TestVoucherLedger(CostTestCase):
 	def setUp(self):
 		super().setUp()
 		self.addCleanup(self._reset_perpetual_flag)
+		self.addCleanup(frappe.clear_document_cache, "Company", self.company)
+		self.cost_account = self.make_account("_Test DI Cost Expense")
+		self.abbr = frappe.get_cached_value("Company", self.company, "abbr")
+		self.vat = f"VAT 20% - {self.abbr}"
 
 	def _reset_perpetual_flag(self):
 		frappe.local.enable_perpetual_inventory = {}
@@ -729,22 +867,41 @@ class TestVoucherLedger(CostTestCase):
 		return flt(sum(r.debit for r in rows) - sum(r.credit for r in rows), 2)
 
 	def stock_value(self, dossier):
-		receipt = dossier.receptions[0].purchase_receipt
+		receipts = list({row.purchase_receipt for row in dossier.receptions})
 		rows = frappe.get_all(
 			"Stock Ledger Entry",
-			filters={"voucher_no": receipt, "is_cancelled": 0},
+			filters={"voucher_no": ("in", receipts), "is_cancelled": 0},
 			fields=["stock_value_difference"],
 		)
 		return flt(sum(r.stock_value_difference for r in rows), 2)
 
-	def item_valuation(self, dossier):
+	def valuation(self, receipt_item):
 		row = frappe.db.get_value(
-			"Purchase Receipt Item",
-			dossier.receptions[0].purchase_receipt_item,
-			["valuation_rate", "stock_qty"],
-			as_dict=True,
+			"Purchase Receipt Item", receipt_item, ["valuation_rate", "stock_qty"], as_dict=True
 		)
 		return flt(flt(row.valuation_rate) * flt(row.stock_qty), 2)
+
+	def assert_valuations(self, dossier, voucher):
+		"""Each item is valued at its goods plus the charges the voucher gave it (and earlier ones)."""
+		for row in dossier.receptions:
+			landed = flt(
+				frappe.db.get_value(
+					"Purchase Receipt Item", row.purchase_receipt_item, "landed_cost_voucher_amount"
+				)
+			)
+			self.assertEqual(self.valuation(row.purchase_receipt_item), flt(row.base_net_amount + landed, 2))
+
+	def vat_taxes(self):
+		return [
+			{
+				"category": "Total",
+				"add_deduct_tax": "Add",
+				"charge_type": "On Net Total",
+				"account_head": self.vat,
+				"description": "TVA 20 %",
+				"rate": 20,
+			}
+		]
 
 	def scenario(self):
 		"""100 x 2.5 EUR at 10.8 (2700), a cost invoice of 400 + 270 and 20 % TVA, one voucher."""
@@ -752,21 +909,11 @@ class TestVoucherLedger(CostTestCase):
 			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
 		)
 		dossier = self.received_dossier()
-		abbr = frappe.get_cached_value("Company", self.company, "abbr")
 		invoice = self.cost_invoice(
 			dossier,
-			("Fret international", 400),
-			("Droits de douane", 270),
-			taxes=[
-				{
-					"category": "Total",
-					"add_deduct_tax": "Add",
-					"charge_type": "On Net Total",
-					"account_head": f"VAT 20% - {abbr}",
-					"description": "TVA 20 %",
-					"rate": 20,
-				}
-			],
+			("Fret international", 400, self.cost_account),
+			("Droits de douane", 270, self.cost_account),
+			taxes=self.vat_taxes(),
 		)
 		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
 		voucher.submit()
@@ -776,30 +923,29 @@ class TestVoucherLedger(CostTestCase):
 	def test_perpetual_inventory_on(self):
 		self.set_perpetual(True)
 		dossier, invoice, voucher = self.scenario()
-		expense = frappe.get_cached_value("Company", self.company, "default_expense_account")
-		vat = f"VAT 20% - {frappe.get_cached_value('Company', self.company, 'abbr')}"
-		self.assertEqual(self.balance(expense), 0)  # invoice debit, voucher credit
+		self.assertEqual(self.balance(self.cost_account), 0)  # invoice debit, voucher credit
 		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + self.COSTS)
-		self.assertEqual(self.balance(vat), 134)
+		self.assertEqual(self.balance(self.vat), 134)
 		self.assertEqual(
-			frappe.db.count("GL Entry", {"account": vat, "voucher_no": invoice.name, "is_cancelled": 0}), 1
+			frappe.db.count("GL Entry", {"account": self.vat, "voucher_no": invoice.name, "is_cancelled": 0}),
+			1,
 		)
 		self.assertEqual(self.stock_value(dossier), self.GOODS + self.COSTS)
-		self.assertEqual(self.item_valuation(dossier), self.GOODS + self.COSTS)
+		self.assert_valuations(dossier, voucher)
 		voucher.cancel()
-		self.assertEqual(self.balance(expense), self.COSTS)
+		self.assertEqual(self.balance(self.cost_account), self.COSTS)
 		self.assertEqual(self.balance(self.account("Stock")), self.GOODS)
-		self.assertEqual(self.balance(vat), 134)
+		self.assertEqual(self.balance(self.vat), 134)
 		self.assertEqual(self.stock_value(dossier), self.GOODS)
-		self.assertEqual(self.item_valuation(dossier), self.GOODS)
+		self.assert_valuations(dossier, voucher)
 
 	def test_perpetual_inventory_off(self):
 		self.set_perpetual(False)
 		dossier, _invoice, voucher = self.scenario()
-		self.assertEqual(
-			frappe.db.count("GL Entry", {"voucher_type": "Landed Cost Voucher", "voucher_no": voucher.name}),
-			0,
-		)
+		# the voucher posts nothing (ERPNext would post under the Purchase Receipt): the stock account
+		# is untouched and the cost stays on the expense account
+		self.assertEqual(self.balance(self.account("Stock")), 0)
+		self.assertEqual(self.balance(self.cost_account), self.COSTS)
 		self.assertEqual(
 			frappe.db.count(
 				"GL Entry", {"voucher_no": dossier.receptions[0].purchase_receipt, "is_cancelled": 0}
@@ -807,24 +953,115 @@ class TestVoucherLedger(CostTestCase):
 			0,
 		)
 		self.assertEqual(self.stock_value(dossier), self.GOODS + self.COSTS)
-		self.assertEqual(self.item_valuation(dossier), self.GOODS + self.COSTS)
+		self.assert_valuations(dossier, voucher)
 		voucher.cancel()
 		self.assertEqual(self.stock_value(dossier), self.GOODS)
-		self.assertEqual(self.item_valuation(dossier), self.GOODS)
+		self.assert_valuations(dossier, voucher)
 
-	def test_a_credit_note_gives_the_right_stock_and_expense_balances(self):
+	def test_two_items_in_one_voucher(self):
+		self.set_perpetual(True)
+		dossier = self.two_item_dossier()  # 2700 + 990
+		self.cost_invoice(
+			dossier, ("Fret international", 200, self.cost_account), ("Assurance", 36.9, self.cost_account)
+		)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		voucher.submit()
+		dossier.reload()
+		self.assertEqual(self.balance(self.cost_account), 0)
+		self.assertEqual(self.balance(self.account("Stock")), 3690 + 236.9)
+		self.assertEqual(self.stock_value(dossier), 3690 + 236.9)
+		self.assert_valuations(dossier, voucher)
+		self.assertEqual(sorted(flt(i.applicable_charges) for i in voucher.items), [109.9, 127.0])
+
+	def test_a_positive_total_with_a_negative_row(self):
+		self.set_perpetual(True)
+		frappe.db.set_value(
+			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
+		)
+		dossier = self.received_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400, self.cost_account))
+		frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name)).submit()
+		credit = self.credit_note(invoice, 0.25)  # -100 freight
+		self.cost_invoice(dossier, ("Droits de douane", 300, self.cost_account))
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(
+			{t.description: flt(t.amount) for t in voucher.taxes},
+			{"Fret international": -100, "Droits de douane": 300},
+		)
+		self.assertEqual(json.loads(voucher.avoirs_frais), [credit.name])
+		voucher.submit()
+		dossier.reload()
+		self.assertEqual(self.balance(self.cost_account), 0)
+		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + 400 + 200)
+		self.assert_valuations(dossier, voucher)
+
+	def test_a_netted_credit_note_is_posted(self):
+		self.set_perpetual(True)
+		frappe.db.set_value(
+			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
+		)
+		dossier = self.received_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400, self.cost_account))
+		frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name)).submit()
+		self.credit_note(invoice, 0.25)  # -100
+		self.cost_invoice(
+			dossier, ("Fret international", 150, self.cost_account), ("Assurance", 50, self.cost_account)
+		)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(
+			{t.description: flt(t.amount) for t in voucher.taxes}, {"Fret international": 50, "Assurance": 50}
+		)
+		voucher.submit()
+		dossier.reload()
+		self.assertEqual((dossier.couts_finalises, dossier.status), (1, "Coûts finalisés"))
+		self.assertEqual(self.balance(self.cost_account), 0)
+		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + 400 + 100)
+		self.assert_valuations(dossier, voucher)
+
+	def test_a_negative_voucher_on_one_account_is_merged_and_posted(self):
 		self.set_perpetual(True)
 		dossier, invoice, _ = self.scenario()
-		expense = frappe.get_cached_value("Company", self.company, "default_expense_account")
-		credit = self.credit_note(invoice, 0.25, only="Fret international")  # 100 back
+		self.credit_note(invoice, 0.25)  # -100 freight, -67.50 duties, same account
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(
+			[(t.description, flt(t.amount)) for t in voucher.taxes],
+			[("Fret international, Droits de douane", -167.5)],
+		)
+		voucher.submit()
+		dossier.reload()
+		self.assertEqual(self.balance(self.cost_account), 0)
+		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + self.COSTS - 167.5)
+		self.assert_valuations(dossier, voucher)
+
+	def credit_note_run(self, perpetual):
+		self.set_perpetual(perpetual)
+		dossier, invoice, _ = self.scenario()
+		self.credit_note(invoice, 0.25, only="Fret international")  # 100 back
+		self.assertEqual(self.balance(self.vat), 134 - 20)  # the credit note reverses its TVA
 		second = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
 		second.submit()
-		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + self.COSTS - 100)
-		# invoice 670 - credit note 100 - first voucher 670 + second voucher (-100 stock, +100 expense)
-		self.assertEqual(self.balance(expense), 0)
+		dossier.reload()
 		self.assertEqual(self.stock_value(dossier), self.GOODS + self.COSTS - 100)
-		self.assertEqual(self.item_valuation(dossier), self.GOODS + self.COSTS - 100)
+		self.assert_valuations(dossier, second)
+		if perpetual:
+			self.assertEqual(self.balance(self.account("Stock")), self.GOODS + self.COSTS - 100)
+			# invoice 670 - credit note 100 - first voucher 670 + second voucher (-100 stock, +100 expense)
+			self.assertEqual(self.balance(self.cost_account), 0)
+		else:
+			self.assertEqual(self.balance(self.account("Stock")), 0)
+			self.assertEqual(self.balance(self.cost_account), self.COSTS - 100)
 		second.cancel()
-		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + self.COSTS)
 		self.assertEqual(self.stock_value(dossier), self.GOODS + self.COSTS)
-		self.assertTrue(credit)
+		self.assert_valuations(dossier, second)
+		self.assertEqual(self.balance(self.vat), 114)
+		if perpetual:
+			self.assertEqual(self.balance(self.account("Stock")), self.GOODS + self.COSTS)
+			self.assertEqual(self.balance(self.cost_account), -100)  # the credit note stands alone again
+		else:
+			self.assertEqual(self.balance(self.cost_account), self.COSTS - 100)
+
+	def test_a_credit_note_with_perpetual_inventory_on(self):
+		self.credit_note_run(True)
+
+	def test_a_credit_note_with_perpetual_inventory_off(self):
+		self.credit_note_run(False)

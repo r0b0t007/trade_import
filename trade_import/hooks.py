@@ -233,6 +233,7 @@ doc_events = {
 	},
 	"Landed Cost Voucher": {
 		"validate": "trade_import.dossier.costs.voucher_validate",
+		"before_cancel": "trade_import.dossier.costs.voucher_before_cancel",
 		"on_submit": "trade_import.dossier.costs.voucher_on_submit",
 		"on_cancel": "trade_import.dossier.costs.voucher_on_cancel",
 	},
@@ -248,6 +249,7 @@ doc_events = {
 			"trade_import.dossier.costs.invoice_validate",
 		],
 		"before_update_after_submit": "trade_import.dossier.costs.invoice_before_update_after_submit",
+		"before_cancel": "trade_import.dossier.costs.invoice_before_cancel",
 		"on_submit": [
 			"trade_import.stock_comptable.on_submit_stock_voucher",
 			"trade_import.dossier.costs.invoice_on_submit",

@@ -83,17 +83,41 @@ def _cost_lines(dossier: str, ignore_invoice: str | None = None) -> list[frappe.
 	return entries
 
 
-def _covered_credit_notes(dossier: str) -> set[str]:
-	"""Credit notes listed by the submitted vouchers of the Dossier."""
-	covered: set[str] = set()
-	for raw in frappe.get_all(
+def _parse_credit_notes(raw, voucher: str | None = None) -> list[str]:
+	"""The credit-note names of an `avoirs_frais` value; invalid text is a French error."""
+	if not raw:
+		return []
+	try:
+		names = json.loads(raw)
+	except ValueError:
+		names = None
+	if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+		frappe.throw(
+			_("Le champ « Avoirs de frais » du bon {0} n'est pas une liste valide.").format(
+				frappe.bold(voucher or "")
+			),
+			title=_("Avoirs de frais invalides"),
+		)
+	return names
+
+
+def _credit_note_vouchers(dossier: str) -> dict[str, str]:
+	"""Credit note -> the submitted voucher of the Dossier that lists it."""
+	covered: dict[str, str] = {}
+	for voucher in frappe.get_all(
 		"Landed Cost Voucher",
 		filters={"dossier_importation": dossier, "docstatus": 1},
-		pluck="avoirs_frais",
+		fields=["name", "avoirs_frais"],
+		order_by="creation",
 	):
-		if raw:
-			covered.update(json.loads(raw))
+		for note in _parse_credit_notes(voucher.avoirs_frais, voucher.name):
+			covered.setdefault(note, voucher.name)
 	return covered
+
+
+def _covered_credit_notes(dossier: str) -> set[str]:
+	"""Credit notes listed by the submitted vouchers of the Dossier."""
+	return set(_credit_note_vouchers(dossier))
 
 
 def _has_submitted_voucher(dossier: str) -> bool:
@@ -129,62 +153,73 @@ def refresh_costs(dossier: str, ignore_invoice: str | None = None) -> None:
 
 
 def invoice_validate(doc, method=None) -> None:
-	"""A cost line needs a Dossier of the same company, and a stock invoice cannot carry one."""
+	"""A cost line needs an open Dossier of the same company; a stock invoice cannot carry one."""
 	if not any(row.get("type_frais_importation") for row in doc.get("items") or []):
 		return
-	if not doc.get("dossier_importation") and doc.get("is_return") and doc.get("return_against"):
-		# the field is no_copy: a credit note takes the Dossier of the invoice it returns
-		doc.dossier_importation = frappe.db.get_value(
-			"Purchase Invoice", doc.return_against, "dossier_importation"
-		)
+	returned_dossier = None
+	if doc.get("is_return") and doc.get("return_against"):
+		returned_dossier = frappe.db.get_value("Purchase Invoice", doc.return_against, "dossier_importation")
+		if not doc.get("dossier_importation"):
+			# the field is no_copy: a credit note takes the Dossier of the invoice it returns
+			doc.dossier_importation = returned_dossier
 	if not doc.get("dossier_importation"):
 		frappe.throw(
 			_("Une ligne de frais d'importation demande un dossier d'importation sur la facture."),
 			title=_("Dossier manquant"),
+		)
+	if doc.get("is_return") and doc.get("return_against") and doc.dossier_importation != returned_dossier:
+		frappe.throw(
+			_("Cet avoir doit porter le dossier de la facture qu'il retourne ({0}).").format(
+				frappe.bold(returned_dossier or _("aucun dossier"))
+			),
+			title=_("Dossier de l'avoir"),
 		)
 	if doc.get("update_stock"):
 		frappe.throw(
 			_("Une facture qui met à jour le stock ne peut pas porter de ligne de frais d'importation."),
 			title=_("Facture de stock"),
 		)
-	company = frappe.db.get_value("Dossier Importation", doc.dossier_importation, "company")
-	if company is None:
+	dossier = frappe.db.get_value(
+		"Dossier Importation", doc.dossier_importation, ["company", "status"], as_dict=True
+	)
+	if dossier is None:
 		frappe.throw(
 			_("Le dossier d'importation {0} n'existe pas.").format(frappe.bold(doc.dossier_importation)),
 			title=_("Dossier introuvable"),
 		)
-	if company != doc.company:
+	if dossier.company != doc.company:
 		frappe.throw(
 			_("Le dossier {0} appartient à la société {1}, pas à {2}.").format(
-				frappe.bold(doc.dossier_importation), frappe.bold(company), frappe.bold(doc.company)
+				frappe.bold(doc.dossier_importation), frappe.bold(dossier.company), frappe.bold(doc.company)
 			),
 			title=_("Société différente"),
+		)
+	if dossier.status == rules.STATUS_CLOSED:
+		frappe.throw(
+			_("Le dossier {0} est clôturé.").format(frappe.bold(doc.dossier_importation)),
+			title=_("Dossier clôturé"),
 		)
 	for row in doc.get("items") or []:
 		if row.get("type_frais_importation"):
 			_check_cost_line(row)
 
 
-# Accounts that would put a cost line into stock, receivables, cash or assets by another road.
-FORBIDDEN_COST_ACCOUNT_TYPES = (
-	"Tax",
-	"Stock",
-	"Stock Received But Not Billed",
-	"Receivable",
-	"Payable",
-	"Bank",
-	"Cash",
-	"Fixed Asset",
-	"Capital Work in Progress",
-	"Accumulated Depreciation",
+# Expense accounts that still do not suit a cost spread over the stock value.
+UNSUITABLE_EXPENSE_ACCOUNT_TYPES = (
 	"Depreciation",
-	"Temporary",
+	"Round Off",
+	"Expenses Included In Valuation",
+	"Stock Adjustment",
 )
 
 
 def _check_cost_line(row) -> None:
 	"""A cost line is a service on an expense account, booked at once (the voucher spreads it)."""
-	item = frappe.get_cached_value("Item", row.item_code, ["is_stock_item", "is_fixed_asset"], as_dict=True)
+	item = (
+		frappe.get_cached_value("Item", row.item_code, ["is_stock_item", "is_fixed_asset"], as_dict=True)
+		if row.get("item_code")
+		else None
+	)
 	if item and (item.is_stock_item or item.is_fixed_asset):
 		frappe.throw(
 			_(
@@ -192,22 +227,29 @@ def _check_cost_line(row) -> None:
 			).format(row.idx),
 			title=_("Article de service requis"),
 		)
-	account_type = (
-		frappe.get_cached_value("Account", row.expense_account, "account_type")
+	account = (
+		frappe.get_cached_value("Account", row.expense_account, ["account_type", "root_type"], as_dict=True)
 		if row.get("expense_account")
 		else None
 	)
-	if account_type == "Tax":
+	if account and account.account_type == "Tax":
 		frappe.throw(
 			_(
 				"Ligne {0} : le compte {1} est un compte de taxe. La TVA à l'importation récupérable ne doit pas porter de type de frais : mettez-la sur une ligne sans type de frais."
 			).format(row.idx, frappe.bold(row.expense_account)),
 			title=_("Compte de taxe"),
 		)
-	if account_type in FORBIDDEN_COST_ACCOUNT_TYPES:
+	if account and (
+		account.root_type != "Expense" or account.account_type in UNSUITABLE_EXPENSE_ACCOUNT_TYPES
+	):
 		frappe.throw(
-			_("Ligne {0} : le compte {1} ({2}) ne peut pas porter un frais d'importation.").format(
-				row.idx, frappe.bold(row.expense_account), account_type
+			_(
+				"Ligne {0} : le compte {1} ({2}, {3}) ne convient pas à un frais d'importation : choisissez un compte de charges."
+			).format(
+				row.idx,
+				frappe.bold(row.expense_account),
+				_(account.root_type or "-"),
+				account.account_type or "-",
 			),
 			title=_("Compte non autorisé"),
 		)
@@ -217,6 +259,22 @@ def _check_cost_line(row) -> None:
 				row.idx
 			),
 			title=_("Charge différée"),
+		)
+
+
+def invoice_before_cancel(doc, method=None) -> None:
+	"""A credit note a submitted voucher covers stays: its amount is already off the stock."""
+	if not doc.get("is_return") or not doc.get("dossier_importation"):
+		return
+	if not any(row.get("type_frais_importation") for row in doc.get("items") or []):
+		return
+	voucher = _credit_note_vouchers(doc.dossier_importation).get(doc.name)
+	if voucher:
+		frappe.throw(
+			_("Cet avoir est pris en compte par le bon de coût d'achat {0} : annulez d'abord ce bon.").format(
+				frappe.bold(voucher)
+			),
+			title=_("Avoir pris en compte"),
 		)
 
 
@@ -261,12 +319,78 @@ def _charge_type_row(doc, type_frais: str):
 	)
 
 
+def _stock_reception_rows(doc) -> list[dict]:
+	"""The received rows that take costs: stock items only, no fixed asset."""
+	stock_items = {
+		code
+		for code in {row.item_code for row in doc.receptions}
+		if frappe.get_cached_value("Item", code, "is_stock_item")
+		and not frappe.get_cached_value("Item", code, "is_fixed_asset")
+	}
+	rows = [
+		{
+			"key": row.purchase_receipt_item,
+			"valeur": flt(row.base_net_amount),
+			"quantite": flt(row.stock_qty),
+			"poids": flt(row.poids_kg),
+			"volume": flt(row.volume_m3),
+		}
+		for row in doc.receptions
+		if row.item_code in stock_items
+	]
+	if not rows:
+		frappe.throw(_("Aucun article stocké reçu : rien à valoriser."))
+	return rows
+
+
+def _group_entries(entries: list, precision: int) -> frappe._dict:
+	"""Entries rounded once, then grouped by cost type, by (type, account) and by invoice."""
+	grouped = frappe._dict(by_type={}, by_charge={}, by_invoice={}, credit_notes=[])
+	for entry in entries:
+		amount = flt(entry.base_net_amount, precision)
+		grouped.by_type[entry.type_frais] = grouped.by_type.get(entry.type_frais, 0) + amount
+		charge = (entry.type_frais, entry.expense_account)
+		grouped.by_charge[charge] = grouped.by_charge.get(charge, 0) + amount
+		if entry.is_return:
+			if entry.invoice not in grouped.credit_notes:
+				grouped.credit_notes.append(entry.invoice)
+		else:
+			grouped.by_invoice[entry.invoice] = grouped.by_invoice.get(entry.invoice, 0) + amount
+	return grouped
+
+
+def _split_by_type(doc, by_type: dict[str, float], rows: list[dict], precision: int) -> dict[str, float]:
+	"""Each cost type spread over the received rows by its own method."""
+	per_item: dict[str, float] = {row["key"]: 0.0 for row in rows}
+	for type_frais, amount in by_type.items():
+		amount = flt(amount, precision)
+		if not amount:
+			continue
+		cost_line = _charge_type_row(doc, type_frais)
+		repartition = None
+		if cost_line.repartition:
+			repartition = {key: flt(value) for key, value in json.loads(cost_line.repartition).items()}
+		try:
+			shares = split.split_amount(rows, amount, cost_line.methode, precision, repartition)
+		except split.SplitError as error:
+			frappe.throw(
+				_("Répartition impossible pour le frais {0} : {1}").format(
+					frappe.bold(type_frais), str(error)
+				),
+				title=_("Répartition impossible"),
+			)
+		for key, share in shares.items():
+			per_item[key] += share
+	return {key: flt(amount, precision) for key, amount in per_item.items()}
+
+
 def _voucher_plan(doc) -> frappe._dict:
 	"""What the voucher of this Dossier must contain, from its cost invoices not covered yet.
 
-	Returns `item_charges` (receipt item -> applicable charges), `charges` ((cost type, expense account,
-	amount) rows), `invoices` (invoice -> amount) and `credit_notes` (names). Pure read: it never
-	counts a draft voucher, because only submitted vouchers claim an invoice or cover a credit note.
+	Returns `item_charges` (receipt item -> applicable charges), `charges` ((description, expense
+	account, amount) rows), `invoices` (invoice -> amount) and `credit_notes` (names). Pure read: it
+	never counts a draft voucher, because only submitted vouchers claim an invoice or cover a credit
+	note.
 	"""
 	precision = frappe.get_precision("Landed Cost Item", "applicable_charges")
 	entries = _cost_lines(doc.name)
@@ -281,76 +405,31 @@ def _voucher_plan(doc) -> frappe._dict:
 	unclaimed = [entry for entry in entries if not entry.posted]
 	if not unclaimed:
 		frappe.throw(_("Aucune facture de frais à comptabiliser : toutes sont déjà prises en compte."))
-
-	stock_items = {
-		code
-		for code in {row.item_code for row in doc.receptions}
-		if frappe.get_cached_value("Item", code, "is_stock_item")
-		and not frappe.get_cached_value("Item", code, "is_fixed_asset")
-	}
-	reception_rows = [
-		{
-			"key": row.purchase_receipt_item,
-			"valeur": flt(row.base_net_amount),
-			"quantite": flt(row.stock_qty),
-			"poids": flt(row.poids_kg),
-			"volume": flt(row.volume_m3),
-		}
-		for row in doc.receptions
-		if row.item_code in stock_items
-	]
-	if not reception_rows:
-		frappe.throw(_("Aucun article stocké reçu : rien à valoriser."))
-
-	# Round each entry once, so the three groupings below add up to the same total to the centime.
-	by_type: dict[str, float] = {}
-	by_charge: dict[tuple, float] = {}
-	by_invoice: dict[str, float] = {}
-	credit_notes: list[str] = []
-	for entry in unclaimed:
-		amount = flt(entry.base_net_amount, precision)
-		by_type[entry.type_frais] = by_type.get(entry.type_frais, 0) + amount
-		charge = (entry.type_frais, entry.expense_account)
-		by_charge[charge] = by_charge.get(charge, 0) + amount
-		if entry.is_return:
-			if entry.invoice not in credit_notes:
-				credit_notes.append(entry.invoice)
-		else:
-			by_invoice[entry.invoice] = by_invoice.get(entry.invoice, 0) + amount
-
-	per_item: dict[str, float] = {row["key"]: 0.0 for row in reception_rows}
-	for type_frais, amount in by_type.items():
-		amount = flt(amount, precision)
-		if not amount:
-			continue
-		cost_line = _charge_type_row(doc, type_frais)
-		repartition = None
-		if cost_line.repartition:
-			repartition = {key: flt(value) for key, value in json.loads(cost_line.repartition).items()}
-		try:
-			shares = split.split_amount(reception_rows, amount, cost_line.methode, precision, repartition)
-		except split.SplitError as error:
-			frappe.throw(
-				_("Répartition impossible pour le frais {0} : {1}").format(
-					frappe.bold(type_frais), str(error)
-				),
-				title=_("Répartition impossible"),
-			)
-		for key, share in shares.items():
-			per_item[key] += share
-	items = {key: flt(amount, precision) for key, amount in per_item.items()}
+	rows = _stock_reception_rows(doc)
+	grouped = _group_entries(unclaimed, precision)
+	items = _split_by_type(doc, grouped.by_type, rows, precision)
 	charges = [
 		(type_frais, account, flt(amount, precision))
-		for (type_frais, account), amount in by_charge.items()
+		for (type_frais, account), amount in grouped.by_charge.items()
 		if flt(amount, precision)
 	]
+	charges = _merge_negative_charges(charges, precision)
 	_check_postable(items, charges, precision)
 	return frappe._dict(
 		item_charges=items,
 		charges=charges,
-		invoices={name: flt(amount, precision) for name, amount in by_invoice.items()},
-		credit_notes=credit_notes,
+		invoices={name: flt(amount, precision) for name, amount in grouped.by_invoice.items()},
+		credit_notes=grouped.credit_notes,
 	)
+
+
+def _merge_negative_charges(charges: list[tuple], precision: int) -> list[tuple]:
+	"""A negative total on one account becomes one charge row, which ERPNext posts correctly."""
+	total = flt(sum(amount for _type, _account, amount in charges), precision)
+	if total >= 0 or len(charges) < 2 or len({account for _type, account, _amount in charges}) != 1:
+		return charges
+	description = ", ".join(dict.fromkeys(type_frais for type_frais, _account, _amount in charges))
+	return [(description, charges[0][1], total)]
 
 
 def _check_postable(items: dict[str, float], charges: list[tuple], precision: int) -> None:
@@ -359,7 +438,8 @@ def _check_postable(items: dict[str, float], charges: list[tuple], precision: in
 	With a total above zero it books each charge row for its share of the items' charges, rows of
 	either sign. With a total of zero or below it falls back to booking every item's whole charge
 	against every charge row (stock_controller.get_item_account_wise_lcv_entries), which is only
-	right for a single row. So: no zero total, and a negative total only with one charge row.
+	right for a single row. So: no zero total, and a negative total only with one charge row (the
+	plan has merged the rows of a single account already).
 	"""
 	total = flt(sum(amount for _type, _account, amount in charges), precision)
 	if not charges or not total:
@@ -371,7 +451,7 @@ def _check_postable(items: dict[str, float], charges: list[tuple], precision: in
 		if len(charges) > 1:
 			frappe.throw(
 				_(
-					"Le bon serait négatif avec plusieurs lignes de frais, ce que le stock ne comptabilise pas correctement : comptabilisez ces avoirs avec une nouvelle facture de frais ou à la main."
+					"Le bon serait négatif avec plusieurs comptes de charges, ce que le stock ne comptabilise pas correctement : comptabilisez ces avoirs avec une nouvelle facture de frais ou à la main."
 				),
 				title=_("Bon négatif impossible"),
 			)
@@ -475,12 +555,16 @@ def voucher_validate(doc, method=None) -> None:
 	dossier = frappe.get_doc("Dossier Importation", doc.dossier_importation)
 	plan = _voucher_plan(dossier)
 	precision = frappe.get_precision("Landed Cost Item", "applicable_charges")
-	items = {row.purchase_receipt_item: flt(row.applicable_charges, precision) for row in doc.items}
+	items: dict[str, float] = {}
+	for row in doc.items:
+		items[row.purchase_receipt_item] = flt(
+			items.get(row.purchase_receipt_item, 0) + flt(row.applicable_charges), precision
+		)
 	charges = sorted((row.description, row.expense_account, flt(row.amount, precision)) for row in doc.taxes)
 	invoices: dict[str, float] = {}
 	for row in doc.vendor_invoices:
 		invoices[row.vendor_invoice] = flt(invoices.get(row.vendor_invoice, 0) + flt(row.amount), precision)
-	credit_notes = sorted(json.loads(doc.get("avoirs_frais") or "[]"))
+	credit_notes = sorted(_parse_credit_notes(doc.get("avoirs_frais"), doc.name))
 	if (
 		items != plan.item_charges
 		or charges != sorted(plan.charges)
@@ -492,6 +576,28 @@ def voucher_validate(doc, method=None) -> None:
 				"Ce bon a été créé par le dossier {0} et ne peut pas être modifié : supprimez-le et cliquez à nouveau sur Finaliser les coûts."
 			).format(frappe.bold(doc.dossier_importation)),
 			title=_("Bon non modifiable"),
+		)
+
+
+def voucher_before_cancel(doc, method=None) -> None:
+	"""Vouchers of a Dossier are cancelled newest first: each one values the stock on top of the last."""
+	if not doc.get("dossier_importation"):
+		return
+	later = frappe.db.get_value(
+		"Landed Cost Voucher",
+		{
+			"dossier_importation": doc.dossier_importation,
+			"docstatus": 1,
+			"creation": (">", doc.creation),
+			"name": ("!=", doc.name),
+		},
+		"name",
+		order_by="creation",
+	)
+	if later:
+		frappe.throw(
+			_("Annulez d'abord le bon {0}, plus récent, du même dossier.").format(frappe.bold(later)),
+			title=_("Ordre d'annulation"),
 		)
 
 
