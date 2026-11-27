@@ -190,8 +190,8 @@ class TestCostInvoices(CostTestCase):
 
 	def test_a_draft_invoice_does_not_count(self):
 		dossier = self.received_dossier()
-		self.cost_invoice(dossier, ("Assurance", 30))
 		self.cost_invoice(dossier, ("Assurance", 20), submit=False)
+		self.cost_invoice(dossier, ("Assurance", 30))  # the submit refresh sees the draft
 		dossier.reload()
 		self.assertEqual(len(dossier.frais), 1)
 		self.assertEqual(flt(dossier.frais[0].montant_reel), 30)
