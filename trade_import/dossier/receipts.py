@@ -66,9 +66,7 @@ def refresh_from_receipts(dossier: str, ignore_receipt: str | None = None) -> No
 			row.exchange_rate = (
 				flt(entries[-1].conversion_rate) if entries else flt(order_rates.get(row.purchase_order))
 			)
-		share_base = flt(row.stock_qty)
 		for entry in entries:
-			share = flt(entry.stock_qty) / share_base if share_base else 0
 			doc.append(
 				"receptions",
 				{
@@ -79,8 +77,6 @@ def refresh_from_receipts(dossier: str, ignore_receipt: str | None = None) -> No
 					"qty": entry.qty,
 					"stock_qty": entry.stock_qty,
 					"base_net_amount": entry.base_net_amount,
-					"poids_kg": flt(flt(row.poids_kg) * share, 3),
-					"volume_m3": flt(flt(row.volume_m3) * share, 6),
 				},
 			)
 	doc.flags.from_linked_document = True

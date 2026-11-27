@@ -821,9 +821,32 @@ class TestReceptionRows(DossierTestCase):
 	def test_the_unreceived_part_is_valued_at_the_order_price(self):
 		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
 		self.receive(dossier, 60, 11.0)
+		self.receive(dossier, 20, 11.2)
 		dossier.reload()
-		# 60 received at 11.0 (1650) + 40 still to come at 2.5 x the line's rate (11.0).
-		self.assertEqual(flt(dossier.articles[0].valeur_mad), 1650 + 40 * 2.5 * 11.0)
+		# 60 at 11.0 (1650) + 20 at 11.2 (560) + 20 still to come at 2.5 x the line's rate (11.2).
+		self.assertEqual(flt(dossier.articles[0].valeur_mad), 1650 + 560 + 20 * 2.5 * 11.2)
+
+	def test_a_later_edit_of_the_line_packing_reaches_the_reception_rows(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		self.receive(dossier, 60, 11.0)
+		dossier.reload()
+		dossier.articles[0].poids_kg = 200
+		dossier.articles[0].source_colisage = "Liste de colisage"
+		dossier.save()
+		dossier.reload()
+		self.assertEqual(flt(dossier.articles[0].poids_kg), 200)
+		self.assertEqual(flt(dossier.receptions[0].poids_kg), 120)
+
+	def test_reception_rows_add_up_to_the_line_weight_exactly(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		dossier.articles[0].poids_kg = 100
+		dossier.articles[0].source_colisage = "Liste de colisage"
+		dossier.save()
+		for qty in (33.333, 33.333, 33.334):
+			self.receive(dossier, qty, 11.0)
+			dossier.reload()
+		self.assertEqual(len(dossier.receptions), 3)
+		self.assertEqual(flt(sum(flt(r.poids_kg, 3) for r in dossier.receptions), 3), 100.0)
 
 	def test_cancelling_a_receipt_removes_its_rows(self):
 		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))

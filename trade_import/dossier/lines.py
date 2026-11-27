@@ -70,6 +70,34 @@ def prepare_lines(doc) -> None:
 		)
 		row.poids_kg = flt(row.poids_kg, row.precision("poids_kg"))
 		row.volume_m3 = flt(row.volume_m3, row.precision("volume_m3"))
+		split_packing_over_receptions(doc, row)
+
+
+def split_packing_over_receptions(doc, row) -> None:
+	"""Weight and volume of each reception row: its share of the line's figures.
+
+	The rounding leftover goes on the last row, so the rows of a fully received line add up to the
+	line's figure exactly (a partly received line adds up to the received share).
+	"""
+	received_rows = [
+		r for r in doc.get("receptions") or [] if r.purchase_order_item == row.purchase_order_item
+	]
+	if not row.purchase_order_item or not received_rows:
+		return
+	for field in ("poids_kg", "volume_m3"):
+		precision = received_rows[0].precision(field)
+		total_stock_qty = flt(row.stock_qty)
+		share = sum(flt(r.stock_qty) for r in received_rows) / total_stock_qty if total_stock_qty else 0
+		target = flt(flt(row.get(field)) * share, precision)
+		given = 0.0
+		for received in received_rows[:-1]:
+			part = flt(
+				flt(row.get(field)) * flt(received.stock_qty) / total_stock_qty if total_stock_qty else 0,
+				precision,
+			)
+			received.set(field, part)
+			given += part
+		received_rows[-1].set(field, flt(target - given, precision))
 
 
 def set_totals(doc) -> None:
