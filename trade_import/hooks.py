@@ -198,14 +198,14 @@ doc_events = {
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
 	},
 	"Purchase Receipt": {
-		"validate": "trade_import.dossier_flow.link_purchase_document",
+		"validate": "trade_import.dossier.receipts.link_purchase_document",
 		"on_submit": [
 			"trade_import.stock_comptable.on_submit_stock_voucher",
-			"trade_import.dossier_flow.receipt_on_submit",
+			"trade_import.dossier.receipts.receipt_on_submit",
 		],
 		"on_cancel": [
 			"trade_import.stock_comptable.on_cancel_stock_voucher",
-			"trade_import.dossier_flow.receipt_on_cancel",
+			"trade_import.dossier.receipts.receipt_on_cancel",
 		],
 	},
 	"Stock Entry": {
@@ -215,7 +215,7 @@ doc_events = {
 	# Other vouchers that move real stock outside the Delivery Note. The mirror reads their
 	# Stock Ledger Entries, so a Purchase Invoice without update stock posts nothing.
 	"Purchase Invoice": {
-		"validate": "trade_import.dossier_flow.link_purchase_document",
+		"validate": "trade_import.dossier.receipts.link_purchase_document",
 		"on_submit": "trade_import.stock_comptable.on_submit_stock_voucher",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_stock_voucher",
 	},

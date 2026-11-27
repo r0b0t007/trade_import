@@ -42,7 +42,7 @@ function save_first(frm, next) {
 
 function show_order_dialog(frm) {
 	frappe.call({
-		method: "trade_import.dossier_flow.get_open_order_lines",
+		method: "trade_import.dossier.api.get_open_order_lines",
 		args: { company: frm.doc.company },
 		callback: ({ message }) => {
 			const lines = message || [];
@@ -113,7 +113,7 @@ function show_order_dialog(frm) {
 						return;
 					}
 					frappe.call({
-						method: "trade_import.dossier_flow.add_order_lines",
+						method: "trade_import.dossier.api.add_order_lines",
 						args: {
 							dossier: frm.doc.name,
 							po_items: chosen.map((row) => row.purchase_order_item),
@@ -133,7 +133,7 @@ function show_order_dialog(frm) {
 
 function create_receipts(frm) {
 	frappe.call({
-		method: "trade_import.dossier_flow.create_receipts",
+		method: "trade_import.dossier.api.create_receipts",
 		args: { dossier: frm.doc.name },
 		freeze: true,
 		callback: ({ message }) => {
