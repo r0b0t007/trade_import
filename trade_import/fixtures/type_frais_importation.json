@@ -1,0 +1,83 @@
+[
+ {
+  "description": null,
+  "docstatus": 0,
+  "doctype": "Type Frais Importation",
+  "methode_par_defaut": "Poids",
+  "modified": "2026-11-27 21:13:11.872714",
+  "name": "Fret international",
+  "nom": "Fret international"
+ },
+ {
+  "description": null,
+  "docstatus": 0,
+  "doctype": "Type Frais Importation",
+  "methode_par_defaut": "Valeur",
+  "modified": "2026-11-27 21:13:11.877596",
+  "name": "Assurance",
+  "nom": "Assurance"
+ },
+ {
+  "description": null,
+  "docstatus": 0,
+  "doctype": "Type Frais Importation",
+  "methode_par_defaut": "Valeur",
+  "modified": "2026-11-27 21:13:11.882534",
+  "name": "Droits de douane",
+  "nom": "Droits de douane"
+ },
+ {
+  "description": null,
+  "docstatus": 0,
+  "doctype": "Type Frais Importation",
+  "methode_par_defaut": "Valeur",
+  "modified": "2026-11-27 21:13:11.887684",
+  "name": "Transit / dédouanement",
+  "nom": "Transit / dédouanement"
+ },
+ {
+  "description": null,
+  "docstatus": 0,
+  "doctype": "Type Frais Importation",
+  "methode_par_defaut": "Volume",
+  "modified": "2026-11-27 21:13:11.890508",
+  "name": "Magasinage / frais de port",
+  "nom": "Magasinage / frais de port"
+ },
+ {
+  "description": null,
+  "docstatus": 0,
+  "doctype": "Type Frais Importation",
+  "methode_par_defaut": "Poids",
+  "modified": "2026-11-27 21:13:11.893295",
+  "name": "Transport local",
+  "nom": "Transport local"
+ },
+ {
+  "description": null,
+  "docstatus": 0,
+  "doctype": "Type Frais Importation",
+  "methode_par_defaut": "Valeur",
+  "modified": "2026-11-27 21:13:11.895606",
+  "name": "Frais bancaires",
+  "nom": "Frais bancaires"
+ },
+ {
+  "description": null,
+  "docstatus": 0,
+  "doctype": "Type Frais Importation",
+  "methode_par_defaut": "Valeur",
+  "modified": "2026-11-27 21:13:11.900564",
+  "name": "Commission",
+  "nom": "Commission"
+ },
+ {
+  "description": null,
+  "docstatus": 0,
+  "doctype": "Type Frais Importation",
+  "methode_par_defaut": "Valeur",
+  "modified": "2026-11-27 21:13:11.905781",
+  "name": "Autre",
+  "nom": "Autre"
+ }
+]

@@ -27,6 +27,28 @@ fixtures = [
 					"Purchase Receipt-dossier_importation",
 					"Purchase Invoice-dossier_importation",
 					"Item-volume_par_unite",
+					"Purchase Invoice Item-type_frais_importation",
+					"Landed Cost Voucher-dossier_importation",
+				],
+			]
+		],
+	},
+	{
+		"dt": "Type Frais Importation",
+		"filters": [
+			[
+				"name",
+				"in",
+				[
+					"Fret international",
+					"Assurance",
+					"Droits de douane",
+					"Transit / dédouanement",
+					"Magasinage / frais de port",
+					"Transport local",
+					"Frais bancaires",
+					"Commission",
+					"Autre",
 				],
 			]
 		],
