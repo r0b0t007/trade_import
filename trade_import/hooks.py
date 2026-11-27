@@ -29,6 +29,7 @@ fixtures = [
 					"Item-volume_par_unite",
 					"Purchase Invoice Item-type_frais_importation",
 					"Landed Cost Voucher-dossier_importation",
+					"Landed Cost Voucher-avoirs_frais",
 				],
 			]
 		],
@@ -231,6 +232,7 @@ doc_events = {
 		],
 	},
 	"Landed Cost Voucher": {
+		"validate": "trade_import.dossier.costs.voucher_validate",
 		"on_submit": "trade_import.dossier.costs.voucher_on_submit",
 		"on_cancel": "trade_import.dossier.costs.voucher_on_cancel",
 	},
@@ -245,6 +247,7 @@ doc_events = {
 			"trade_import.dossier.receipts.link_purchase_document",
 			"trade_import.dossier.costs.invoice_validate",
 		],
+		"before_update_after_submit": "trade_import.dossier.costs.invoice_before_update_after_submit",
 		"on_submit": [
 			"trade_import.stock_comptable.on_submit_stock_voucher",
 			"trade_import.dossier.costs.invoice_on_submit",
