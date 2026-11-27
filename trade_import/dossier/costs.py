@@ -208,7 +208,6 @@ def invoice_validate(doc, method=None) -> None:
 UNSUITABLE_EXPENSE_ACCOUNT_TYPES = (
 	"Depreciation",
 	"Round Off",
-	"Expenses Included In Valuation",
 	"Stock Adjustment",
 )
 
