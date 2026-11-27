@@ -6,6 +6,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
+from trade_import.dossier import costs, rules
 from trade_import.dossier.lines import available_qty
 
 
@@ -154,3 +155,31 @@ def create_receipts(dossier: str) -> list[str]:
 		receipt.insert()
 		created.append(receipt.name)
 	return created
+
+
+@frappe.whitelist()
+def finalise_costs(dossier: str) -> str:
+	"""Create the draft Landed Cost Voucher for the Dossier's unclaimed cost invoices."""
+	return costs.create_voucher(dossier)
+
+
+@frappe.whitelist()
+def close_dossier(dossier: str) -> None:
+	"""Close a Dossier whose costs are finalised and that has no draft document left."""
+	doc = frappe.get_doc("Dossier Importation", dossier)
+	doc.check_permission("write")
+	drafts = [
+		("Purchase Receipt", {"dossier_importation": dossier, "docstatus": 0}),
+		("Purchase Invoice", {"dossier_importation": dossier, "docstatus": 0}),
+		("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 0}),
+	]
+	if doc.status != rules.STATUS_FINALISED or any(frappe.db.exists(dt, filters) for dt, filters in drafts):
+		frappe.throw(
+			_(
+				"Les coûts doivent être finalisés et aucun document ne doit rester en brouillon pour clôturer le dossier."
+			),
+			title=_("Clôture impossible"),
+		)
+	doc.status = rules.STATUS_CLOSED
+	doc.flags.from_linked_document = True
+	doc.save()

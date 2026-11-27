@@ -4,7 +4,7 @@ import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils import flt
 
-from trade_import.dossier import costs
+from trade_import.dossier import api, costs
 from trade_import.tests.test_dossier_importation import DossierTestCase, make_supplier
 
 SHIPPED = {
@@ -87,6 +87,9 @@ class TestCostLines(DossierTestCase):
 class CostTestCase(DossierTestCase):
 	def setUp(self):
 		super().setUp()
+		# Orders and receipts copy the item's weight UOM, and the test site may have no "Kg" UOM.
+		if not frappe.db.exists("UOM", "Kg"):
+			frappe.get_doc({"doctype": "UOM", "uom_name": "Kg"}).insert()
 		# a cost invoice may carry the same freight item on several lines (one per cost type)
 		previous = frappe.db.get_single_value("Buying Settings", "allow_multiple_items")
 		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 1)  # no commit
@@ -309,3 +312,149 @@ class TestPostedAndFinalised(CostTestCase):
 		self.refresh(dossier)
 		self.assertEqual(dossier.couts_finalises, 0)
 		self.assertEqual(dossier.status, "Réceptionné")
+
+
+class TestVoucher(CostTestCase):
+	def weighted_dossier(self):
+		"""One line 100 x 2.5 EUR at 10.8 received (value 2700), 200 kg."""
+		frappe.db.set_value(
+			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
+		)
+		return self.received_dossier()
+
+	def test_the_voucher_carries_each_item_share_and_claims_the_invoices(self):
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400), ("Droits de douane", 270))
+		name = costs.create_voucher(dossier.name)
+		voucher = frappe.get_doc("Landed Cost Voucher", name)
+		self.assertEqual(voucher.docstatus, 0)
+		self.assertEqual(voucher.dossier_importation, dossier.name)
+		self.assertEqual(voucher.distribute_charges_based_on, "Distribute Manually")
+		self.assertEqual(len(voucher.items), 1)
+		self.assertEqual(flt(voucher.items[0].applicable_charges), 670)
+		self.assertEqual(flt(voucher.total_taxes_and_charges), 670)
+		self.assertEqual(
+			sum(flt(i.applicable_charges) for i in voucher.items),
+			flt(voucher.total_taxes_and_charges),
+		)
+		self.assertEqual(sum(flt(v.amount) for v in voucher.vendor_invoices), 670)
+		self.assertEqual(
+			{t.description: flt(t.amount) for t in voucher.taxes},
+			{"Fret international": 400, "Droits de douane": 270},
+		)
+		self.assertEqual(
+			[(v.vendor_invoice, flt(v.amount)) for v in voucher.vendor_invoices], [(invoice.name, 670)]
+		)
+
+	def test_two_items_are_split_by_each_costs_own_method(self):
+		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 1, "weight_uom": "Kg"})
+		dossier = self.dossier()
+		a = self.order(qty=100, price=2.5)  # 2700 MAD, 100 kg
+		api.add_order_lines(dossier.name, [a.items[0].name])
+		b = self.order(
+			supplier="_Test DI Supplier B", currency="USD", rate=9.9, qty=100, price=1.0
+		)  # 990 MAD, 100 kg
+		api.add_order_lines(dossier.name, [b.items[0].name])
+		for name in api.create_receipts(dossier.name):
+			frappe.get_doc("Purchase Receipt", name).submit()
+		self.cost_invoice(dossier, ("Fret international", 200), ("Assurance", 36.9))
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		by_item = sorted(voucher.items, key=lambda i: i.amount, reverse=True)
+		# freight by weight: 100 / 100 kg -> 100 each; insurance by value: 2700 / 990 of 36.90 -> 27.00 and 9.90
+		self.assertEqual([flt(i.applicable_charges) for i in by_item], [127.0, 109.9])
+
+	def test_a_late_invoice_gets_a_second_voucher_for_itself_only(self):
+		dossier = self.weighted_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		first = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		first.submit()
+		dossier.reload()
+		self.assertEqual(dossier.status, "Coûts finalisés")
+		late = self.cost_invoice(dossier, ("Fret international", 50))
+		dossier.reload()
+		self.assertEqual(dossier.status, "Réceptionné")  # a late invoice reopens it
+		second = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(flt(second.total_taxes_and_charges), 50)
+		self.assertEqual([v.vendor_invoice for v in second.vendor_invoices], [late.name])
+
+	def test_submitting_the_voucher_finalises_the_dossier_and_values_the_stock(self):
+		dossier = self.weighted_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400), ("Droits de douane", 270))
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		voucher.submit()
+		dossier.reload()
+		self.assertEqual(dossier.status, "Coûts finalisés")
+		self.assertEqual(dossier.couts_finalises, 1)
+		rows = {r.type_frais: r for r in dossier.frais}
+		self.assertEqual(flt(rows["Fret international"].montant_comptabilise), 400)
+		receipt_item = dossier.receptions[0].purchase_receipt_item
+		self.assertEqual(
+			flt(frappe.db.get_value("Purchase Receipt Item", receipt_item, "landed_cost_voucher_amount")), 670
+		)
+
+	def test_cancelling_the_voucher_reopens_the_dossier(self):
+		dossier = self.weighted_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		voucher.submit()
+		voucher.cancel()
+		dossier.reload()
+		self.assertEqual(dossier.status, "Réceptionné")
+		self.assertEqual(flt(dossier.frais[0].montant_comptabilise), 0)
+
+	def test_finalising_needs_everything_received(self):
+		order = self.order()
+		dossier = self.dossier()
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		self.cost_invoice(dossier, ("Fret international", 400))
+		with self.assertRaisesRegex(frappe.ValidationError, "reçues"):
+			costs.create_voucher(dossier.name)
+
+	def test_finalising_needs_a_cost_invoice_not_yet_claimed(self):
+		dossier = self.weighted_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "facture de frais"):
+			costs.create_voucher(dossier.name)
+
+	def test_a_partly_claimed_invoice_is_refused(self):
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		frappe.db.set_value("Purchase Invoice", invoice.name, "claimed_landed_cost_amount", 200)
+		with self.assertRaisesRegex(frappe.ValidationError, "partiellement"):
+			costs.create_voucher(dossier.name)
+
+	def test_a_second_draft_voucher_is_refused(self):
+		dossier = self.weighted_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		costs.create_voucher(dossier.name)
+		with self.assertRaisesRegex(frappe.ValidationError, "brouillon"):
+			costs.create_voucher(dossier.name)
+
+	def test_a_percentage_split_uses_the_saved_repartition(self):
+		dossier = self.weighted_dossier()
+		self.cost_invoice(dossier, ("Assurance", 100))
+		dossier.reload()
+		row = dossier.frais[0]
+		row.methode = "Pourcentage"
+		row.repartition = frappe.as_json({dossier.receptions[0].purchase_receipt_item: 100})
+		dossier.save()
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(flt(voucher.items[0].applicable_charges), 100)
+
+	def test_a_split_error_reaches_the_user_in_french(self):
+		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 0})
+		dossier = self.received_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))  # by weight, no weight known
+		with self.assertRaisesRegex(frappe.ValidationError, "poids"):
+			costs.create_voucher(dossier.name)
+
+	def test_closing_needs_finalised_costs_and_no_draft(self):
+		dossier = self.weighted_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "finalisés"):
+			api.close_dossier(dossier.name)
+		self.cost_invoice(dossier, ("Fret international", 400))
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		with self.assertRaisesRegex(frappe.ValidationError, "finalisés"):
+			api.close_dossier(dossier.name)
+		voucher.submit()
+		api.close_dossier(dossier.name)
+		self.assertEqual(frappe.db.get_value("Dossier Importation", dossier.name, "status"), "Clôturé")

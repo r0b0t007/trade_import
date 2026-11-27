@@ -1,10 +1,12 @@
 """Dossier Importation: import costs (CHW-106). Cost lines, cost invoices, the landed cost voucher."""
 
+import json
+
 import frappe
 from frappe import _
 from frappe.utils import flt
 
-from trade_import.dossier import rules
+from trade_import.dossier import rules, split
 
 
 def prepare_costs(doc) -> None:
@@ -143,3 +145,136 @@ def invoice_on_submit(doc, method=None) -> None:
 def invoice_on_cancel(doc, method=None) -> None:
 	if doc.get("dossier_importation") and any(r.get("type_frais_importation") for r in doc.items):
 		refresh_costs(doc.dossier_importation, ignore_invoice=doc.name)
+
+
+def create_voucher(dossier: str) -> str:
+	"""A draft Landed Cost Voucher for the cost invoices not claimed yet, split on the received items."""
+	doc = frappe.get_doc("Dossier Importation", dossier)
+	doc.check_permission("write")
+	if frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 0}):
+		frappe.throw(_("Un brouillon de bon de coût d'achat existe déjà pour ce dossier."))
+	if (
+		not doc.articles
+		or not doc.receptions
+		or any(flt(row.received_qty, 6) < flt(row.qty, 6) for row in doc.articles)
+	):
+		frappe.throw(_("Toutes les lignes doivent être reçues avant de finaliser les coûts."))
+	entries = _cost_lines(dossier)
+	for entry in entries:
+		if not entry.posted and flt(entry.claimed) > 0:
+			frappe.throw(
+				_(
+					"La facture {0} est déjà partiellement prise en compte par un autre bon de coût d'achat : finalisez-la à la main ou annulez ce bon."
+				).format(frappe.bold(entry.invoice)),
+				title=_("Facture partiellement prise en compte"),
+			)
+	unclaimed = [entry for entry in entries if not entry.posted]
+	if not unclaimed:
+		frappe.throw(_("Aucune facture de frais à comptabiliser : toutes sont déjà prises en compte."))
+
+	precision = frappe.get_precision("Landed Cost Item", "applicable_charges")
+	currency = frappe.get_cached_value("Company", doc.company, "default_currency")
+	# Round each entry once, so the three groupings below add up to the same total to the centime.
+	for entry in unclaimed:
+		entry.amount = flt(entry.base_net_amount, precision)
+	reception_rows = [
+		{
+			"key": row.purchase_receipt_item,
+			"valeur": flt(row.base_net_amount),
+			"quantite": flt(row.stock_qty),
+			"poids": flt(row.poids_kg),
+			"volume": flt(row.volume_m3),
+		}
+		for row in doc.receptions
+	]
+	methods = {row.type_frais: row for row in doc.frais}
+	per_item: dict[str, float] = {row["key"]: 0.0 for row in reception_rows}
+	by_type: dict[str, float] = {}
+	by_charge: dict[tuple, float] = {}
+	by_invoice: dict[str, float] = {}
+	for entry in unclaimed:
+		by_type[entry.type_frais] = by_type.get(entry.type_frais, 0) + entry.amount
+		charge = (entry.type_frais, entry.expense_account)
+		by_charge[charge] = by_charge.get(charge, 0) + entry.amount
+		by_invoice[entry.invoice] = by_invoice.get(entry.invoice, 0) + entry.amount
+	for type_frais, amount in by_type.items():
+		cost_line = methods[type_frais]
+		repartition = None
+		if cost_line.repartition:
+			repartition = {key: flt(value) for key, value in json.loads(cost_line.repartition).items()}
+		try:
+			shares = split.split_amount(
+				reception_rows, flt(amount, precision), cost_line.methode, precision, repartition
+			)
+		except split.SplitError as error:
+			frappe.throw(
+				_("Répartition impossible pour le frais {0} : {1}").format(
+					frappe.bold(type_frais), str(error)
+				),
+				title=_("Répartition impossible"),
+			)
+		for key, share in shares.items():
+			per_item[key] += share
+
+	voucher = frappe.new_doc("Landed Cost Voucher")
+	voucher.company = doc.company
+	voucher.posting_date = frappe.utils.nowdate()
+	voucher.dossier_importation = doc.name
+	voucher.distribute_charges_based_on = "Distribute Manually"
+	cost_centers = dict(
+		frappe.get_all(
+			"Purchase Receipt Item",
+			filters={"name": ("in", list(per_item))},
+			fields=["name", "cost_center"],
+			as_list=True,
+		)
+	)
+	for receipt in sorted({row.purchase_receipt for row in doc.receptions}):
+		voucher.append(
+			"purchase_receipts",
+			{"receipt_document_type": "Purchase Receipt", "receipt_document": receipt},
+		)
+	for row in doc.receptions:
+		voucher.append(
+			"items",
+			{
+				"item_code": row.item_code,
+				"qty": row.qty,
+				"rate": flt(row.base_net_amount) / flt(row.qty) if flt(row.qty) else 0,
+				"amount": row.base_net_amount,
+				"receipt_document_type": "Purchase Receipt",
+				"receipt_document": row.purchase_receipt,
+				"purchase_receipt_item": row.purchase_receipt_item,
+				"cost_center": cost_centers.get(row.purchase_receipt_item),
+				"applicable_charges": flt(per_item[row.purchase_receipt_item], precision),
+			},
+		)
+	for (type_frais, account), amount in by_charge.items():
+		voucher.append(
+			"taxes",
+			{
+				"description": type_frais,
+				"expense_account": account,
+				"account_currency": currency,
+				"exchange_rate": 1,
+				"amount": flt(amount, precision),
+				"base_amount": flt(amount, precision),
+			},
+		)
+	for invoice, amount in by_invoice.items():
+		voucher.append("vendor_invoices", {"vendor_invoice": invoice, "amount": flt(amount, precision)})
+	voucher.insert()
+	return voucher.name
+
+
+def _refresh_after_voucher(doc) -> None:
+	if doc.get("dossier_importation"):
+		refresh_costs(doc.dossier_importation)
+
+
+def voucher_on_submit(doc, method=None) -> None:
+	_refresh_after_voucher(doc)
+
+
+def voucher_on_cancel(doc, method=None) -> None:
+	_refresh_after_voucher(doc)

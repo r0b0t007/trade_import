@@ -230,6 +230,10 @@ doc_events = {
 			"trade_import.dossier.receipts.receipt_on_cancel",
 		],
 	},
+	"Landed Cost Voucher": {
+		"on_submit": "trade_import.dossier.costs.voucher_on_submit",
+		"on_cancel": "trade_import.dossier.costs.voucher_on_cancel",
+	},
 	"Stock Entry": {
 		"on_submit": "trade_import.stock_comptable.on_submit_stock_voucher",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_stock_voucher",
