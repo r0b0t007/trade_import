@@ -20,6 +20,8 @@
 - **Commits:** reference `CHW-106`; end the message with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`; never put the text of a forced-flag option in a message.
 - **Test data is fictional.** `marone.localhost` holds real data: every test class rolls back (savepoint), and nothing is created there by hand.
 
+**Execution order:** 1, 2, 3, 4, 5, 6, 7, 10, 8, 9 (Task 10 changes the cost code of Tasks 5 and 7; Task 8 builds the UI on top of it).
+
 ## Decisions made for this PR (differences from the spec; Task 9 amends the spec)
 
 1. **No "keep the estimate".** A cost that is never invoiced would credit an account with no matching debit. "Finaliser" works only from real cost invoices. A cost line without an invoice stays an estimate on the Dossier, for forecast versus actual, and is simply not posted.
@@ -27,7 +29,8 @@
 3. **Cost type DocType is named `Type Frais Importation`** (no apostrophe in a DocType name).
 4. **Percentage and manual splits are keyed by `purchase_receipt_item`** (stable across refreshes), stored as JSON on the cost line, edited in a dialog.
 5. **`Coûts finalisés` is computed**: at least one submitted voucher for the Dossier and no unclaimed cost invoice. A late invoice sends it back to `Réceptionné`. `Clôturé` stays manual.
-6. The refresh flag `from_receipt_refresh` is renamed `from_linked_document` (it now covers cost invoices too).
+6. The refresh flag `from_receipt_refresh` is renamed `from_linked_document` (it now covers cost invoices and cash costs too).
+7. **Cash costs.** Some real costs have no invoice (handling, porters, port counter fees). They are recorded as a submitted Journal Entry of voucher type "Cash Entry" (debit an expense account, credit the company's cash account) linked to the Dossier, with a cost type, a description of who was paid and for what, and an attached receipt or internal cash voucher. No approval step (owner's decision). They count like cost invoices: actual amounts, the same split, the same voucher. A voucher records which entries it covered in a hidden field, because a Journal Entry has no claim counter like an invoice. Only documentable costs are in scope: nothing here is meant to carry informal payments to officials.
 
 ## File structure
 
@@ -39,11 +42,11 @@
 | `trade_import/dossier/lines.py` | `prepare_lines`, `set_totals`, `status_of`, `available_qty`, `check_lines` |
 | `trade_import/dossier/api.py` | whitelisted: `get_open_order_lines`, `add_order_lines`, `create_receipts`, `finalise_costs`, `close_dossier` |
 | `trade_import/dossier/receipts.py` | `refresh_from_receipts`, receipt hooks, `link_purchase_document` |
-| `trade_import/dossier/costs.py` | `prepare_costs`, `refresh_costs`, cost invoice hooks, voucher creation and hooks |
+| `trade_import/dossier/costs.py` | `prepare_costs`, `refresh_costs`, cost invoice hooks, cash costs, voucher creation and hooks |
 | `trade_import/trade_import/doctype/dossier_importation_reception/` | child table: one row per received item |
 | `trade_import/trade_import/doctype/dossier_importation_frais/` | child table: one row per cost type |
 | `trade_import/trade_import/doctype/type_frais_importation/` | cost types (DocType + shipped records as fixtures) |
-| `trade_import/fixtures/` | `custom_field.json` (+2 fields), `type_frais_importation.json` |
+| `trade_import/fixtures/` | `custom_field.json` (+2 fields in Task 3, +5 in Task 10), `type_frais_importation.json` |
 | tests | `test_dossier_flow.py` (rules), `test_dossier_split.py` (engine), `test_dossier_importation.py` (flows), `test_dossier_costs.py` (costs and voucher) |
 
 ## Commands used in this plan
@@ -89,6 +92,12 @@ def voucher_on_cancel(doc, method=None) -> None
 # trade_import/dossier/api.py (Tasks 1 and 7)
 def finalise_costs(dossier: str) -> str      # whitelisted: calls costs.create_voucher
 def close_dossier(dossier: str) -> None      # whitelisted
+# Task 10 (cash costs):
+def create_cash_cost(dossier, type_frais, amount, description, justificatif, posting_date=None) -> str  # submitted Journal Entry name
+def cash_entry_validate(doc, method=None) -> None
+def cash_entry_on_submit(doc, method=None) -> None
+def cash_entry_on_cancel(doc, method=None) -> None
+# api.py: add_cash_cost(dossier, type_frais, amount, description, justificatif, posting_date=None) -> str   # whitelisted
 ```
 
 ---
@@ -1618,6 +1627,389 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 
 ---
 
+### Task 10: Cash costs (real costs with no invoice)
+
+**Files:**
+- Modify: `trade_import/fixtures/custom_field.json`, `trade_import/hooks.py`, `trade_import/dossier/costs.py`, `trade_import/dossier/api.py`, `trade_import/trade_import/doctype/dossier_importation/dossier_importation.js`
+- Test: `trade_import/tests/test_dossier_costs.py` (append `TestCashCosts`)
+
+**Interfaces:**
+- Consumes: `costs._cost_lines`, `costs.refresh_costs`, `costs.create_voucher`, `costs.voucher_on_submit/on_cancel` (Tasks 5 and 7); `CostTestCase.received_dossier()` and `cost_invoice(...)`.
+- Produces: `costs.create_cash_cost(...)`, the Journal Entry hooks, `api.add_cash_cost(...)`; `_cost_lines` now returns invoice lines AND cash entries with the same keys `type_frais`, `document`, `kind` ("invoice" or "cash"), `expense_account`, `base_net_amount`, `claimed`.
+
+- [ ] **Step 1: Write the failing tests** (append to `test_dossier_costs.py`; add `import json` to its imports if missing)
+
+```python
+class TestCashCosts(CostTestCase):
+	def cash(
+		self,
+		dossier,
+		type_frais="Transport local",
+		amount=150,
+		description="Manutention au port, bon n° 12",
+		justificatif="/files/recu-12.pdf",
+	):
+		return costs.create_cash_cost(dossier.name, type_frais, amount, description, justificatif)
+
+	def test_a_cash_cost_is_a_submitted_cash_entry_linked_to_the_dossier(self):
+		dossier = self.received_dossier()
+		name = self.cash(dossier)
+		entry = frappe.get_doc("Journal Entry", name)
+		self.assertEqual(
+			(entry.docstatus, entry.voucher_type, entry.dossier_importation), (1, "Cash Entry", dossier.name)
+		)
+		self.assertEqual(entry.type_frais_importation, "Transport local")
+		self.assertEqual(entry.justificatif, "/files/recu-12.pdf")
+		self.assertEqual(entry.user_remark, "Manutention au port, bon n° 12")
+		self.assertEqual(flt(entry.total_debit), 150)
+		credit = [a for a in entry.accounts if flt(a.credit) > 0][0]
+		self.assertEqual(
+			credit.account, frappe.get_cached_value("Company", self.company, "default_cash_account")
+		)
+
+	def test_it_sets_the_actual_amount_like_an_invoice(self):
+		dossier = self.received_dossier()
+		self.cash(dossier)
+		self.cost_invoice(dossier, ("Transport local", 50))
+		dossier.reload()
+		row = dossier.frais[0]
+		self.assertEqual(
+			(row.type_frais, flt(row.montant_reel), row.methode), ("Transport local", 200, "Poids")
+		)
+
+	def test_what_is_needed_to_record_it(self):
+		dossier = self.received_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "montant"):
+			self.cash(dossier, amount=0)
+		with self.assertRaisesRegex(frappe.ValidationError, "description"):
+			self.cash(dossier, description="  ")
+		with self.assertRaisesRegex(frappe.ValidationError, "justificatif"):
+			self.cash(dossier, justificatif="")
+
+	def test_a_closed_dossier_takes_no_cash_cost(self):
+		dossier = self.received_dossier()
+		frappe.db.set_value("Dossier Importation", dossier.name, "status", "Clôturé")
+		with self.assertRaisesRegex(frappe.ValidationError, "clôtur"):
+			self.cash(dossier)
+
+	def test_a_hand_made_entry_with_a_cost_type_needs_the_rules(self):
+		dossier = self.received_dossier()
+		cash = frappe.get_cached_value("Company", self.company, "default_cash_account")
+		expense = frappe.get_cached_value("Company", self.company, "default_expense_account")
+		cost_center = frappe.get_cached_value("Company", self.company, "cost_center")
+
+		def entry(**fields):
+			return frappe.get_doc(
+				{
+					"doctype": "Journal Entry",
+					"voucher_type": "Cash Entry",
+					"company": self.company,
+					"posting_date": frappe.utils.nowdate(),
+					"accounts": [
+						{"account": expense, "debit_in_account_currency": 40, "cost_center": cost_center},
+						{"account": cash, "credit_in_account_currency": 40, "cost_center": cost_center},
+					],
+					**fields,
+				}
+			)
+
+		with self.assertRaisesRegex(frappe.ValidationError, "dossier"):
+			entry(type_frais_importation="Autre", user_remark="x", justificatif="/files/x").insert()
+		with self.assertRaisesRegex(frappe.ValidationError, "justificatif"):
+			entry(type_frais_importation="Autre", dossier_importation=dossier.name, user_remark="x").insert()
+
+	def test_the_voucher_includes_cash_costs_and_marks_them_when_submitted(self):
+		dossier = self.received_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		cash_entry = self.cash(dossier, "Transport local", 150)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(flt(voucher.total_taxes_and_charges), 550)
+		self.assertEqual([v.vendor_invoice for v in voucher.vendor_invoices], [invoice.name])
+		self.assertEqual(json.loads(voucher.entrees_especes), [cash_entry])
+		self.assertEqual(flt(voucher.items[0].applicable_charges), 550)
+		voucher.submit()
+		self.assertEqual(frappe.db.get_value("Journal Entry", cash_entry, "couts_comptabilises"), 1)
+		dossier.reload()
+		self.assertEqual(dossier.status, "Coûts finalisés")
+		voucher.cancel()
+		self.assertEqual(frappe.db.get_value("Journal Entry", cash_entry, "couts_comptabilises"), 0)
+		dossier.reload()
+		self.assertEqual(dossier.status, "Réceptionné")
+
+	def test_a_voucher_can_be_made_of_cash_costs_only(self):
+		dossier = self.received_dossier()
+		self.cash(dossier, "Transport local", 150)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(len(voucher.vendor_invoices), 0)
+		self.assertEqual(flt(voucher.total_taxes_and_charges), 150)
+
+	def test_a_cash_entry_already_in_a_voucher_is_not_taken_again(self):
+		dossier = self.received_dossier()
+		self.cash(dossier, "Transport local", 150)
+		first = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		first.submit()
+		with self.assertRaisesRegex(frappe.ValidationError, "facture de frais"):
+			costs.create_voucher(dossier.name)
+		self.cash(dossier, "Autre", 20, "Pourboire documenté")
+		second = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(flt(second.total_taxes_and_charges), 20)
+
+	def test_cancelling_a_cash_entry_takes_it_out_of_the_actual_amount(self):
+		dossier = self.received_dossier()
+		name = self.cash(dossier, "Transport local", 150)
+		frappe.get_doc("Journal Entry", name).cancel()
+		dossier.reload()
+		self.assertEqual(flt(dossier.frais[0].montant_reel), 0)
+
+	def test_the_api_wrapper_checks_permission_and_returns_the_entry(self):
+		dossier = self.received_dossier()
+		name = api.add_cash_cost(
+			dossier.name, "Autre", 30, "Frais de dossier documentés", "/files/recu-30.pdf"
+		)
+		self.assertEqual(frappe.db.get_value("Journal Entry", name, "dossier_importation"), dossier.name)
+```
+
+- [ ] **Step 2: Run to confirm failure**
+
+Run `test_dossier_costs` on `generic.localhost`. Expected: FAIL/ERROR (`create_cash_cost` is not defined).
+
+- [ ] **Step 3: Custom Fields and the fixtures hook**
+
+Append to `custom_field.json` (inside the array; mind the commas):
+
+```json
+ {"doctype": "Custom Field", "name": "Journal Entry-dossier_importation", "dt": "Journal Entry", "module": "Trade Import", "fieldname": "dossier_importation", "fieldtype": "Link", "label": "Dossier d'importation", "options": "Dossier Importation", "insert_after": "company", "read_only": 1, "allow_on_submit": 1, "in_standard_filter": 1, "no_copy": 1, "search_index": 1},
+ {"doctype": "Custom Field", "name": "Journal Entry-type_frais_importation", "dt": "Journal Entry", "module": "Trade Import", "fieldname": "type_frais_importation", "fieldtype": "Link", "label": "Type de frais d'importation", "options": "Type Frais Importation", "insert_after": "dossier_importation", "read_only": 1, "allow_on_submit": 1, "no_copy": 1},
+ {"doctype": "Custom Field", "name": "Journal Entry-justificatif", "dt": "Journal Entry", "module": "Trade Import", "fieldname": "justificatif", "fieldtype": "Attach", "label": "Justificatif (reçu ou bon de caisse)", "insert_after": "type_frais_importation", "read_only": 1, "allow_on_submit": 1, "no_copy": 1},
+ {"doctype": "Custom Field", "name": "Journal Entry-couts_comptabilises", "dt": "Journal Entry", "module": "Trade Import", "fieldname": "couts_comptabilises", "fieldtype": "Check", "label": "Pris en compte dans un bon de coût d'achat", "insert_after": "justificatif", "hidden": 1, "read_only": 1, "allow_on_submit": 1, "no_copy": 1},
+ {"doctype": "Custom Field", "name": "Landed Cost Voucher-entrees_especes", "dt": "Landed Cost Voucher", "module": "Trade Import", "fieldname": "entrees_especes", "fieldtype": "Long Text", "label": "Frais en espèces pris en compte (JSON)", "insert_after": "dossier_importation", "hidden": 1, "read_only": 1, "allow_on_submit": 1, "no_copy": 1}
+```
+
+In `hooks.py` add the five names to the Custom Field name list of the `fixtures` entry, and add the Journal Entry events to `doc_events` (merge with an existing Journal Entry entry if there is one):
+
+```python
+	"Journal Entry": {
+		"validate": "trade_import.dossier.costs.cash_entry_validate",
+		"on_submit": "trade_import.dossier.costs.cash_entry_on_submit",
+		"on_cancel": "trade_import.dossier.costs.cash_entry_on_cancel",
+	},
+```
+
+- [ ] **Step 4: Change the cost code of Tasks 5 and 7, and add the cash code** (`costs.py`)
+
+First, in `_cost_lines` (Task 5): rename the selected `line.parent.as_("invoice")` to `line.parent.as_("document")`, add `ConstantColumn("invoice").as_("kind")` to its select (`from pypika.terms import ConstantColumn`), and rename its `ignore_invoice` parameter to `ignore_document`. Update the callers: `refresh_costs(dossier, ignore_document=None)`, `invoice_on_cancel` (`ignore_document=doc.name`) and any test call that passes `ignore_invoice`. Rename the function itself to `_invoice_lines` and add the following, so that `_cost_lines` returns both kinds:
+
+```python
+def _cash_lines(dossier: str, ignore_document: str | None = None) -> list[frappe._dict]:
+	"""Submitted cash entries of the Dossier, in company currency."""
+	entry = frappe.qb.DocType("Journal Entry")
+	row = frappe.qb.DocType("Journal Entry Account")
+	query = (
+		frappe.qb.from_(row)
+		.join(entry)
+		.on(row.parent == entry.name)
+		.select(
+			entry.type_frais_importation.as_("type_frais"),
+			entry.name.as_("document"),
+			ConstantColumn("cash").as_("kind"),
+			row.account.as_("expense_account"),
+			row.debit.as_("base_net_amount"),
+			entry.couts_comptabilises.as_("claimed"),
+		)
+		.where(
+			(entry.docstatus == 1)
+			& (entry.dossier_importation == dossier)
+			& (entry.type_frais_importation.isnotnull())
+			& (entry.type_frais_importation != "")
+			& (row.debit > 0)
+		)
+		.orderby(entry.posting_date)
+		.orderby(entry.creation)
+	)
+	if ignore_document:
+		query = query.where(entry.name != ignore_document)
+	return query.run(as_dict=True)
+
+
+def _cost_lines(dossier: str, ignore_document: str | None = None) -> list[frappe._dict]:
+	"""Submitted cost invoice lines and cash entries of the Dossier, oldest first within each kind."""
+	return _invoice_lines(dossier, ignore_document) + _cash_lines(dossier, ignore_document)
+```
+
+In `create_voucher` (Task 7): use `entry.document` where it used `entry.invoice`; build `by_invoice` only from entries with `kind == "invoice"`; collect `cash_entries = sorted({e.document for e in unclaimed if e.kind == "cash"})` and, before `voucher.insert()`, set `voucher.entrees_especes = json.dumps(cash_entries) if cash_entries else None`. The message when nothing is unclaimed becomes "Aucune facture de frais ou frais en espèces à comptabiliser : tout est déjà pris en compte." (it must still contain "facture de frais": the tests match that text).
+
+Replace `voucher_on_submit` and `voucher_on_cancel` (Task 7) so that they mark or unmark the entries the voucher covered before refreshing the Dossier:
+
+```python
+def _mark_cash_entries(doc, value: int) -> None:
+	for name in json.loads(doc.get("entrees_especes") or "[]"):
+		frappe.db.set_value("Journal Entry", name, "couts_comptabilises", value, update_modified=False)
+
+
+def voucher_on_submit(doc, method=None) -> None:
+	_mark_cash_entries(doc, 1)
+	_refresh_after_voucher(doc)
+
+
+def voucher_on_cancel(doc, method=None) -> None:
+	_mark_cash_entries(doc, 0)
+	_refresh_after_voucher(doc)
+```
+
+Then add the cash cost code:
+
+```python
+def create_cash_cost(
+	dossier: str,
+	type_frais: str,
+	amount: float,
+	description: str,
+	justificatif: str,
+	posting_date: str | None = None,
+) -> str:
+	"""Record a real cost paid in cash, with no invoice, as a submitted Cash Entry of the Dossier."""
+	doc = frappe.get_doc("Dossier Importation", dossier)
+	doc.check_permission("write")
+	if doc.status == rules.STATUS_CLOSED:
+		frappe.throw(_("Le dossier est clôturé : on ne peut plus y ajouter de frais."))
+	amount = flt(amount, frappe.get_precision("Journal Entry Account", "debit_in_account_currency"))
+	if amount <= 0:
+		frappe.throw(_("Le montant du frais doit être supérieur à zéro."))
+	if not (description or "").strip():
+		frappe.throw(_("Une description est nécessaire : qui a été payé, et pour quoi."))
+	if not justificatif:
+		frappe.throw(_("Joignez un justificatif : un reçu ou un bon de caisse signé."))
+	cash = frappe.get_cached_value("Company", doc.company, "default_cash_account")
+	expense = frappe.db.get_value(
+		"Account",
+		{"company": doc.company, "account_type": "Expenses Included In Valuation", "is_group": 0},
+	) or frappe.get_cached_value("Company", doc.company, "default_expense_account")
+	if not cash or not expense:
+		frappe.throw(_("La société doit avoir un compte de caisse et un compte de charges par défaut."))
+	cost_center = frappe.get_cached_value("Company", doc.company, "cost_center")
+	entry = frappe.get_doc(
+		{
+			"doctype": "Journal Entry",
+			"voucher_type": "Cash Entry",
+			"company": doc.company,
+			"posting_date": posting_date or frappe.utils.nowdate(),
+			"user_remark": description.strip(),
+			"dossier_importation": dossier,
+			"type_frais_importation": type_frais,
+			"justificatif": justificatif,
+			"accounts": [
+				{"account": expense, "debit_in_account_currency": amount, "cost_center": cost_center},
+				{"account": cash, "credit_in_account_currency": amount, "cost_center": cost_center},
+			],
+		}
+	)
+	entry.flags.ignore_permissions = True  # the user may write the Dossier without owning Journal Entries
+	entry.insert()
+	entry.submit()
+	return entry.name
+
+
+def cash_entry_validate(doc, method=None) -> None:
+	"""A Journal Entry with a cost type is a cash cost of a Dossier: it must follow the rules."""
+	if not doc.get("type_frais_importation"):
+		return
+	if not doc.get("dossier_importation"):
+		frappe.throw(_("Un frais en espèces demande un dossier d'importation."), title=_("Dossier manquant"))
+	if frappe.db.get_value("Dossier Importation", doc.dossier_importation, "company") != doc.company:
+		frappe.throw(_("Le dossier appartient à une autre société."), title=_("Société différente"))
+	if not doc.get("justificatif"):
+		frappe.throw(_("Joignez un justificatif : un reçu ou un bon de caisse signé."))
+	if not (doc.get("user_remark") or "").strip():
+		frappe.throw(_("Une description est nécessaire : qui a été payé, et pour quoi."))
+	if len([row for row in doc.accounts if flt(row.debit) > 0]) != 1:
+		frappe.throw(_("Un frais en espèces a une seule ligne au débit : le compte de charge."))
+
+
+def cash_entry_on_submit(doc, method=None) -> None:
+	if doc.get("dossier_importation") and doc.get("type_frais_importation"):
+		refresh_costs(doc.dossier_importation)
+
+
+def cash_entry_on_cancel(doc, method=None) -> None:
+	if doc.get("dossier_importation") and doc.get("type_frais_importation"):
+		refresh_costs(doc.dossier_importation, ignore_document=doc.name)
+```
+
+(`rules` is already imported in `costs.py` from Task 4.) Append to `api.py`:
+
+```python
+@frappe.whitelist()
+def add_cash_cost(
+	dossier: str,
+	type_frais: str,
+	amount: float,
+	description: str,
+	justificatif: str,
+	posting_date: str | None = None,
+) -> str:
+	"""Record a cost paid in cash, with a description and a receipt, on the Dossier."""
+	return costs.create_cash_cost(dossier, type_frais, amount, description, justificatif, posting_date)
+```
+
+- [ ] **Step 5: The dialog** (`dossier_importation.js`)
+
+In `refresh(frm)`, in the permitted block next to the other action buttons (same gating: write permission, status not "Clôturé"), add `frm.add_custom_button(__("Ajouter un frais en espèces"), () => save_first(frm, () => show_cash_dialog(frm)), group);` and append:
+
+```javascript
+function show_cash_dialog(frm) {
+	const dialog = new frappe.ui.Dialog({
+		title: __("Frais payé en espèces"),
+		fields: [
+			{ fieldname: "type_frais", fieldtype: "Link", options: "Type Frais Importation", label: __("Type de frais"), reqd: 1 },
+			{ fieldname: "amount", fieldtype: "Currency", label: __("Montant"), reqd: 1 },
+			{ fieldname: "posting_date", fieldtype: "Date", label: __("Date"), default: frappe.datetime.get_today(), reqd: 1 },
+			{ fieldname: "description", fieldtype: "Small Text", label: __("Qui a été payé, et pour quoi"), reqd: 1 },
+			{ fieldname: "justificatif", fieldtype: "Attach", label: __("Justificatif (reçu ou bon de caisse signé)"), reqd: 1 },
+		],
+		primary_action_label: __("Enregistrer"),
+		primary_action(values) {
+			frappe.call({
+				method: "trade_import.dossier.api.add_cash_cost",
+				args: { dossier: frm.doc.name, ...values },
+				freeze: true,
+				callback: ({ message }) => {
+					dialog.hide();
+					frappe.show_alert({
+						message: __("Frais enregistré : {0}", [frappe.utils.escape_html(message)]),
+						indicator: "green",
+					});
+					frm.reload_doc();
+				},
+			});
+		},
+	});
+	dialog.show();
+}
+```
+
+`save_first(frm, next)` is the helper added in PR 1 (it saves a dirty form, then calls `next`).
+
+- [ ] **Step 6: Migrate and run**
+
+```bash
+$BENCH 'cd frappe-bench && bench --site generic.localhost migrate'
+$BENCH 'cd frappe-bench && bench build --app trade_import && bench --site generic.localhost clear-cache'
+$BENCH 'cd frappe-bench && bench --site generic.localhost run-tests --module trade_import.tests.test_dossier_costs'
+$BENCH 'cd frappe-bench && bench --site generic.localhost run-tests --module trade_import.tests.test_dossier_importation'
+```
+Expected: PASS. Likely adjustments, fixed in the code and not in the tests unless ERPNext's behaviour is the cause: a Cash Entry may demand fields the plain voucher type does not; the debit account line must not be a group; ERPNext's Journal Entry validation may refuse changes to the `allow_on_submit` fields after submit (they are set before submit here). Report any ERPNext behaviour that differs from this plan.
+
+- [ ] **Step 7: Commit**
+
+```bash
+cd apps/trade_import && pre-commit run --all-files
+git add -A && git commit -m "feat(CHW-106): cash costs without an invoice, recorded as cash entries
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
+```
+
+---
+
 ### Task 8: The Coûts tab: buttons and the split dialog
 
 **Files:**
@@ -1778,7 +2170,7 @@ Expected: `OK` on both sites; the three counts 0. (The full suite on `marone.loc
 
 - [ ] **Step 2: Fixtures round trip**
 
-`bench --site marone.localhost export-fixtures --app trade_import`, then `git status --short` and read the diff: the seven Custom Fields and the nine cost types must be unchanged in content. Keep the exported formatting.
+`bench --site marone.localhost export-fixtures --app trade_import`, then `git status --short` and read the diff: the twelve Custom Fields and the nine cost types must be unchanged in content. Keep the exported formatting.
 
 - [ ] **Step 3: Amend the spec**
 
