@@ -1,9 +1,12 @@
 """Spread one cost over the received items of a Dossier (CHW-106). Pure: no database, no frappe.
 
 A row is {"key", "valeur", "quantite", "poids", "volume"}. The result maps each key to its share.
-Shares are rounded to `precision` and always add up to the amount exactly: the leftover of the
-rounding goes to the row with the largest basis (the first one on a tie).
+All arithmetic is exact (Decimal). The amount is rounded half-up to `precision` first, then split
+by the largest-remainder method, so the shares add up to that rounded amount exactly, never go
+below zero for a positive amount (or above for a negative one) and never exceed the amount.
 """
+
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 
 from trade_import.dossier.rules import (
 	METHOD_MANUAL,
@@ -20,6 +23,8 @@ _BASIS = {
 	METHOD_WEIGHT: ("poids", "poids"),
 	METHOD_VOLUME: ("volume", "volume"),
 }
+_PERCENT_TOLERANCE = Decimal("0.0001")
+_PRECISION = 120  # digits of working precision: far more than any amount times any basis
 
 
 class SplitError(Exception):
@@ -35,48 +40,81 @@ def split_amount(
 ) -> dict[str, float]:
 	if not rows:
 		raise SplitError("Aucune ligne reçue : il n'y a rien sur quoi répartir ce frais.")
-	if method in _BASIS:
-		return _by_basis(rows, amount, method, precision)
-	if method in (METHOD_PERCENT, METHOD_MANUAL):
-		return _by_repartition(rows, amount, method, precision, repartition)
-	raise SplitError(f"Méthode de répartition inconnue : {method}.")
+	if method not in _BASIS and method not in (METHOD_PERCENT, METHOD_MANUAL):
+		raise SplitError(f"Méthode de répartition inconnue : {method}.")
+	with localcontext() as ctx:
+		ctx.prec = _PRECISION
+		quantum = Decimal(1).scaleb(-precision)
+		amount = _round(_number(amount, required=True), quantum)
+		if method in _BASIS:
+			shares = _by_basis(rows, amount, method, quantum)
+		else:
+			shares = _by_repartition(rows, amount, method, quantum, repartition)
+	return {key: float(share) + 0.0 for key, share in shares.items()}
 
 
-def _by_basis(rows, amount, method, precision):
+def _number(value, required=False) -> Decimal:
+	"""Exact Decimal of a number. None is 0 unless required; text, NaN and infinity are refused."""
+	if value is None and not required:
+		return Decimal(0)
+	if isinstance(value, bool) or not isinstance(value, int | float | Decimal):
+		raise SplitError(f"Valeur non numérique : {value!r}.")
+	number = Decimal(str(value))
+	if not number.is_finite():
+		raise SplitError(f"Valeur non numérique : {value!r}.")
+	return number
+
+
+def _round(value: Decimal, quantum: Decimal) -> Decimal:
+	return value.quantize(quantum, rounding=ROUND_HALF_UP)
+
+
+def _by_basis(rows, amount, method, quantum):
 	field, label = _BASIS[method]
-	bases = {row["key"]: float(row[field] or 0) for row in rows}
+	bases = {row["key"]: _number(row.get(field)) for row in rows}
 	if any(basis < 0 for basis in bases.values()):
 		raise SplitError(f"Base de répartition négative ({label}).")
-	total = sum(bases.values())
-	if not total:
+	if not sum(bases.values()):
 		raise SplitError(
 			f"La somme du {label} de toutes les lignes reçues est nulle : répartition impossible."
 		)
-	shares = {key: round(amount * basis / total, precision) for key, basis in bases.items()}
-	return _settle(shares, bases, amount, precision)
+	return _largest_remainder(bases, amount, quantum)
 
 
-def _by_repartition(rows, amount, method, precision, repartition):
+def _by_repartition(rows, amount, method, quantum, repartition):
 	keys = [row["key"] for row in rows]
 	if not repartition or set(keys) - set(repartition):
 		raise SplitError("Répartition incomplète : chaque ligne reçue doit avoir sa part.")
 	if set(repartition) - set(keys):
 		raise SplitError("Répartition avec une ligne inconnue : mettez-la à jour.")
-	values = {key: float(repartition[key] or 0) for key in keys}
+	values = {key: _number(repartition[key]) for key in keys}
 	if method == METHOD_PERCENT:
-		if abs(sum(values.values()) - 100) > 0.01:
+		if any(value < 0 for value in values.values()):
+			raise SplitError("Un pourcentage ne peut pas être négatif.")
+		if abs(sum(values.values()) - 100) > _PERCENT_TOLERANCE:
 			raise SplitError("Les pourcentages doivent faire 100 au total.")
-		shares = {key: round(amount * value / 100, precision) for key, value in values.items()}
-		return _settle(shares, values, amount, precision)
-	if round(sum(values.values()), precision) != round(amount, precision):
+		return _largest_remainder(values, amount, quantum)
+	values = {key: _round(value, quantum) for key, value in values.items()}
+	if any(value * amount < 0 for value in values.values()) or (not amount and any(values.values())):
+		raise SplitError("Un montant saisi doit être du même signe que le frais.")
+	if sum(values.values()) != amount:
 		raise SplitError("La somme des montants saisis ne correspond pas au frais à répartir.")
-	return {key: round(value, precision) for key, value in values.items()}
+	return values
 
 
-def _settle(shares, bases, amount, precision):
-	"""Give the rounding leftover to the largest basis so the shares add up to the amount."""
-	leftover = round(amount - sum(shares.values()), precision)
-	if leftover:
-		largest = max(bases, key=lambda key: abs(bases[key]))
-		shares[largest] = round(shares[largest] + leftover, precision)
-	return shares
+def _largest_remainder(bases: dict, amount: Decimal, quantum: Decimal) -> dict:
+	"""Split `amount` in proportion to `bases` in whole quanta; the shares add up to it exactly."""
+	total = sum(bases.values())
+	units = abs(amount) / quantum  # a whole number of quanta
+	floors, remainders = {}, {}
+	for key, basis in bases.items():
+		numerator = units * basis
+		floors[key] = numerator // total  # truncated toward zero (everything is >= 0)
+		remainders[key] = numerator - floors[key] * total  # exact, compared as a fraction of `total`
+	missing = int(units - sum(floors.values()))
+	order = {key: index for index, key in enumerate(bases)}
+	ranked = sorted(bases, key=lambda key: (-remainders[key], -bases[key], order[key]))
+	for key in ranked[:missing]:
+		floors[key] += 1
+	sign = -1 if amount < 0 else 1
+	return {key: sign * count * quantum for key, count in floors.items()}
