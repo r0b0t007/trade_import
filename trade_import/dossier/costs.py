@@ -62,7 +62,20 @@ def _cost_lines(dossier: str, ignore_invoice: str | None = None) -> list[frappe.
 	)
 	if ignore_invoice:
 		query = query.where(invoice.name != ignore_invoice)
-	return query.run(as_dict=True)
+	entries = query.run(as_dict=True)
+	precision = frappe.get_precision("Dossier Importation Frais", "montant_reel")
+	totals: dict[str, float] = {}
+	for entry in entries:
+		totals[entry.invoice] = totals.get(entry.invoice, 0) + flt(entry.base_net_amount)
+	for entry in entries:
+		entry.invoice_total = flt(totals[entry.invoice], precision)
+		# posted: the invoice's claimed amount covers all its cost lines
+		entry.posted = flt(entry.claimed, precision) >= entry.invoice_total
+	return entries
+
+
+def _has_submitted_voucher(dossier: str) -> bool:
+	return bool(frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 1}))
 
 
 def refresh_costs(dossier: str, ignore_invoice: str | None = None) -> None:
@@ -78,7 +91,7 @@ def refresh_costs(dossier: str, ignore_invoice: str | None = None) -> None:
 	posted: dict[str, float] = {}
 	for entry in cost_lines:
 		actual[entry.type_frais] = actual.get(entry.type_frais, 0) + flt(entry.base_net_amount)
-		if flt(entry.claimed) > 0:
+		if entry.posted:
 			posted[entry.type_frais] = posted.get(entry.type_frais, 0) + flt(entry.base_net_amount)
 	rows = {row.type_frais: row for row in doc.frais}
 	for type_frais in actual:
@@ -87,11 +100,8 @@ def refresh_costs(dossier: str, ignore_invoice: str | None = None) -> None:
 	for type_frais, row in rows.items():
 		row.montant_reel = flt(actual.get(type_frais, 0), row.precision("montant_reel"))
 		row.montant_comptabilise = flt(posted.get(type_frais, 0), row.precision("montant_comptabilise"))
-	has_voucher = bool(
-		frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 1})
-	)
-	unclaimed = any(flt(entry.claimed) <= 0 for entry in cost_lines)
-	doc.couts_finalises = 1 if has_voucher and not unclaimed else 0
+	unclaimed = any(not entry.posted for entry in cost_lines)
+	doc.couts_finalises = 1 if _has_submitted_voucher(dossier) and not unclaimed else 0
 	doc.flags.from_linked_document = True
 	doc.save(ignore_permissions=True)
 
@@ -111,6 +121,11 @@ def invoice_validate(doc, method=None) -> None:
 			title=_("Facture de stock"),
 		)
 	company = frappe.db.get_value("Dossier Importation", doc.dossier_importation, "company")
+	if company is None:
+		frappe.throw(
+			_("Le dossier d'importation {0} n'existe pas.").format(frappe.bold(doc.dossier_importation)),
+			title=_("Dossier introuvable"),
+		)
 	if company != doc.company:
 		frappe.throw(
 			_("Le dossier {0} appartient à la société {1}, pas à {2}.").format(

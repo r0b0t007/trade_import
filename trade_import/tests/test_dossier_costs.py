@@ -1,7 +1,10 @@
+from unittest.mock import patch
+
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils import flt
 
+from trade_import.dossier import costs
 from trade_import.tests.test_dossier_importation import DossierTestCase, make_supplier
 
 SHIPPED = {
@@ -85,7 +88,10 @@ class CostTestCase(DossierTestCase):
 	def setUp(self):
 		super().setUp()
 		# a cost invoice may carry the same freight item on several lines (one per cost type)
-		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 1)
+		previous = frappe.db.get_single_value("Buying Settings", "allow_multiple_items")
+		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 1)  # no commit
+		frappe.clear_document_cache("Buying Settings", "Buying Settings")
+		self.addCleanup(self._restore_multiple_items, previous)
 		self.forwarder = make_supplier("_Test DI Forwarder", self.company_currency)
 		if not frappe.db.exists("Item", "_Test DI Freight"):
 			frappe.get_doc(
@@ -98,6 +104,10 @@ class CostTestCase(DossierTestCase):
 					"is_stock_item": 0,
 				}
 			).insert(ignore_permissions=True)
+
+	def _restore_multiple_items(self, previous):
+		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", previous)
+		frappe.clear_document_cache("Buying Settings", "Buying Settings")
 
 	def received_dossier(self, qty=100):
 		"""A Dossier with one order line fully received (100 x 2.5 EUR at 10.8)."""
@@ -180,12 +190,14 @@ class TestCostInvoices(CostTestCase):
 
 	def test_a_draft_invoice_does_not_count(self):
 		dossier = self.received_dossier()
-		self.cost_invoice(dossier, ("Assurance", 30), submit=False)
+		self.cost_invoice(dossier, ("Assurance", 30))
+		self.cost_invoice(dossier, ("Assurance", 20), submit=False)
 		dossier.reload()
-		self.assertEqual(len(dossier.frais), 0)
+		self.assertEqual(len(dossier.frais), 1)
+		self.assertEqual(flt(dossier.frais[0].montant_reel), 30)
 
 	def test_a_cost_line_needs_a_dossier(self):
-		with self.assertRaisesRegex(frappe.ValidationError, "dossier"):
+		with self.assertRaisesRegex(frappe.ValidationError, "demande un dossier d'importation"):
 			self.cost_invoice(None, ("Assurance", 30))
 
 	def test_the_dossier_must_be_of_the_same_company(self):
@@ -199,12 +211,12 @@ class TestCostInvoices(CostTestCase):
 			}
 		).insert(ignore_permissions=True)
 		dossier = frappe.get_doc({"doctype": "Dossier Importation", "company": other.name}).insert()
-		with self.assertRaisesRegex(frappe.ValidationError, "société"):
+		with self.assertRaisesRegex(frappe.ValidationError, "appartient à la société"):
 			self.cost_invoice(dossier, ("Assurance", 30))
 
 	def test_a_stock_invoice_cannot_carry_cost_lines(self):
 		dossier = self.received_dossier()
-		with self.assertRaisesRegex(frappe.ValidationError, "stock"):
+		with self.assertRaisesRegex(frappe.ValidationError, "met à jour le stock"):
 			self.cost_invoice(dossier, ("Assurance", 30), update_stock=1)
 
 	def test_an_invoice_without_cost_lines_is_left_alone(self):
@@ -212,3 +224,88 @@ class TestCostInvoices(CostTestCase):
 		self.cost_invoice(dossier, (None, 30))
 		dossier.reload()
 		self.assertEqual(len(dossier.frais), 0)
+
+	def test_a_goods_invoice_linked_to_the_dossier_is_accepted(self):
+		dossier = self.received_dossier()
+		invoice = frappe.get_doc(
+			{
+				"doctype": "Purchase Invoice",
+				"supplier": self.forwarder,
+				"company": self.company,
+				"currency": self.company_currency,
+				"bill_no": "_TEST-DI-GOODS",
+				"update_stock": 1,
+				"dossier_importation": dossier.name,
+				"items": [
+					{
+						"item_code": self.item_code,
+						"qty": 1,
+						"rate": 10,
+						"warehouse": self.warehouse,
+					}
+				],
+			}
+		).insert()
+		self.assertTrue(invoice.name)
+		dossier.reload()
+		self.assertEqual(len(dossier.frais), 0)
+
+	def test_a_missing_dossier_gets_a_clear_message(self):
+		invoice = frappe.get_doc(
+			{
+				"doctype": "Purchase Invoice",
+				"supplier": self.forwarder,
+				"company": self.company,
+				"items": [{"item_code": "_Test DI Freight", "qty": 1, "rate": 5}],
+			}
+		)
+		invoice.dossier_importation = "DI-0000-99999"
+		invoice.items[0].type_frais_importation = "Assurance"
+		with self.assertRaisesRegex(frappe.ValidationError, "n'existe pas"):
+			costs.invoice_validate(invoice)
+
+
+class TestPostedAndFinalised(CostTestCase):
+	def claim(self, invoice, amount):
+		frappe.db.set_value("Purchase Invoice", invoice.name, "claimed_landed_cost_amount", amount)
+
+	def refresh(self, dossier, voucher=True):
+		with patch.object(costs, "_has_submitted_voucher", return_value=voucher):
+			costs.refresh_costs(dossier.name)
+		dossier.reload()
+
+	def test_posted_only_when_the_claim_covers_the_whole_invoice(self):
+		dossier = self.received_dossier()
+		invoice = self.cost_invoice(dossier, ("Assurance", 30), ("Fret international", 70))
+		self.refresh(dossier, voucher=False)
+		self.assertEqual(sum(flt(r.montant_comptabilise) for r in dossier.frais), 0)
+		self.claim(invoice, 100)
+		self.refresh(dossier)
+		self.assertEqual(sum(flt(r.montant_comptabilise) for r in dossier.frais), 100)
+		self.assertEqual(dossier.couts_finalises, 1)
+		self.assertEqual(dossier.status, "Coûts finalisés")
+
+	def test_a_partial_claim_is_not_posted_and_reopens_the_dossier(self):
+		dossier = self.received_dossier()
+		invoice = self.cost_invoice(dossier, ("Assurance", 100))
+		self.claim(invoice, 100)
+		self.refresh(dossier)
+		self.assertEqual(
+			(flt(dossier.frais[0].montant_comptabilise), dossier.status), (100, "Coûts finalisés")
+		)
+		self.claim(invoice, 50)
+		self.refresh(dossier)
+		self.assertEqual(flt(dossier.frais[0].montant_comptabilise), 0)
+		self.assertEqual(dossier.couts_finalises, 0)
+		self.assertEqual(dossier.status, "Réceptionné")
+
+	def test_a_late_unclaimed_invoice_reopens_a_finalised_dossier(self):
+		dossier = self.received_dossier()
+		first = self.cost_invoice(dossier, ("Assurance", 100))
+		self.claim(first, 100)
+		self.refresh(dossier)
+		self.assertEqual(dossier.status, "Coûts finalisés")
+		self.cost_invoice(dossier, ("Fret international", 40))
+		self.refresh(dossier)
+		self.assertEqual(dossier.couts_finalises, 0)
+		self.assertEqual(dossier.status, "Réceptionné")
