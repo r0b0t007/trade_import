@@ -12,7 +12,8 @@
   "column_break_dates", "date_depart_reelle", "date_arrivee_reelle", "date_dedouanement_reelle", "date_reception_reelle",
   "section_pieces", "proforma", "facture_commerciale", "liste_colisage", "column_break_pieces", "bl_awb_fichier", "dum_fichier",
   "section_remarques", "remarques",
-  "tab_articles", "articles", "section_receptions", "receptions", "section_totaux", "total_valeur_mad", "column_break_totaux", "total_poids_kg", "total_volume_m3"
+  "tab_articles", "articles", "section_receptions", "receptions", "section_totaux", "total_valeur_mad", "column_break_totaux", "total_poids_kg", "total_volume_m3",
+  "tab_couts", "frais", "section_totaux_frais", "total_frais_estime", "total_frais_reel", "column_break_frais", "pourcentage_frais", "couts_finalises"
  ],
  "fields": [
   {"fieldname": "tab_expedition", "fieldtype": "Tab Break", "label": "Expédition"},
@@ -59,7 +60,15 @@
   {"fieldname": "total_valeur_mad", "fieldtype": "Currency", "label": "Valeur des marchandises", "options": "Company:company:default_currency", "read_only": 1},
   {"fieldname": "column_break_totaux", "fieldtype": "Column Break"},
   {"fieldname": "total_poids_kg", "fieldtype": "Float", "label": "Poids total (kg)", "read_only": 1},
-  {"fieldname": "total_volume_m3", "fieldtype": "Float", "label": "Volume total (m³)", "precision": "6", "read_only": 1}
+  {"fieldname": "total_volume_m3", "fieldtype": "Float", "label": "Volume total (m³)", "precision": "6", "read_only": 1},
+  {"fieldname": "tab_couts", "fieldtype": "Tab Break", "label": "Coûts"},
+  {"fieldname": "frais", "fieldtype": "Table", "label": "Frais d'importation", "options": "Dossier Importation Frais"},
+  {"fieldname": "section_totaux_frais", "fieldtype": "Section Break", "label": "Totaux des frais"},
+  {"fieldname": "total_frais_estime", "fieldtype": "Currency", "label": "Frais estimés", "options": "Company:company:default_currency", "read_only": 1},
+  {"fieldname": "total_frais_reel", "fieldtype": "Currency", "label": "Frais réels", "options": "Company:company:default_currency", "read_only": 1},
+  {"fieldname": "column_break_frais", "fieldtype": "Column Break"},
+  {"fieldname": "pourcentage_frais", "fieldtype": "Percent", "label": "Frais / valeur des marchandises (%)", "read_only": 1},
+  {"default": "0", "fieldname": "couts_finalises", "fieldtype": "Check", "hidden": 1, "label": "Coûts finalisés", "no_copy": 1, "read_only": 1}
  ],
  "index_web_pages_for_search": 1,
  "links": [],
