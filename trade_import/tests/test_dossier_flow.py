@@ -4,8 +4,10 @@ from trade_import.dossier import rules
 
 
 class TestComputeStatus(UnitTestCase):
-	def status(self, has_lines=True, departed=False, arrived=False, all_received=False, current=None):
-		return rules.compute_status(has_lines, departed, arrived, all_received, current)
+	def status(
+		self, has_lines=True, departed=False, arrived=False, all_received=False, finalised=False, current=None
+	):
+		return rules.compute_status(has_lines, departed, arrived, all_received, finalised, current)
 
 	def test_no_lines_is_a_draft(self):
 		self.assertEqual(self.status(has_lines=False), rules.STATUS_DRAFT)
@@ -22,10 +24,21 @@ class TestComputeStatus(UnitTestCase):
 	def test_full_reception_wins_over_the_dates(self):
 		self.assertEqual(self.status(all_received=True), rules.STATUS_RECEIVED)
 
-	def test_later_statuses_are_kept(self):
-		for current in (rules.STATUS_FINALISED, rules.STATUS_CLOSED):
-			self.assertEqual(self.status(all_received=True, current=current), current)
-			self.assertEqual(self.status(has_lines=False, current=current), current)
+	def test_finalised_follows_the_flag_and_needs_the_goods_received(self):
+		self.assertEqual(self.status(all_received=True, finalised=True), rules.STATUS_FINALISED)
+		self.assertEqual(self.status(all_received=False, finalised=True), rules.STATUS_ORDERED)
+
+	def test_closed_is_kept(self):
+		self.assertEqual(
+			self.status(all_received=True, finalised=False, current=rules.STATUS_CLOSED), rules.STATUS_CLOSED
+		)
+		self.assertEqual(self.status(has_lines=False, current=rules.STATUS_CLOSED), rules.STATUS_CLOSED)
+
+	def test_a_dossier_that_was_finalised_goes_back_when_a_late_invoice_arrives(self):
+		self.assertEqual(
+			self.status(all_received=True, finalised=False, current=rules.STATUS_FINALISED),
+			rules.STATUS_RECEIVED,
+		)
 
 
 class TestUnitWeight(UnitTestCase):

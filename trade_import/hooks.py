@@ -237,9 +237,18 @@ doc_events = {
 	# Other vouchers that move real stock outside the Delivery Note. The mirror reads their
 	# Stock Ledger Entries, so a Purchase Invoice without update stock posts nothing.
 	"Purchase Invoice": {
-		"validate": "trade_import.dossier.receipts.link_purchase_document",
-		"on_submit": "trade_import.stock_comptable.on_submit_stock_voucher",
-		"on_cancel": "trade_import.stock_comptable.on_cancel_stock_voucher",
+		"validate": [
+			"trade_import.dossier.receipts.link_purchase_document",
+			"trade_import.dossier.costs.invoice_validate",
+		],
+		"on_submit": [
+			"trade_import.stock_comptable.on_submit_stock_voucher",
+			"trade_import.dossier.costs.invoice_on_submit",
+		],
+		"on_cancel": [
+			"trade_import.stock_comptable.on_cancel_stock_voucher",
+			"trade_import.dossier.costs.invoice_on_cancel",
+		],
 	},
 	"Subcontracting Receipt": {
 		"on_submit": "trade_import.stock_comptable.on_submit_stock_voucher",

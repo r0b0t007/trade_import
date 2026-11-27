@@ -34,3 +34,97 @@ def prepare_costs(doc) -> None:
 	# Before any invoice the estimate gives the expected share; once costs are invoiced, the actual.
 	base = doc.total_frais_reel if flt(doc.total_frais_reel) else doc.total_frais_estime
 	doc.pourcentage_frais = flt(base / goods * 100, 2) if goods else 0
+
+
+def _cost_lines(dossier: str, ignore_invoice: str | None = None) -> list[frappe._dict]:
+	"""Submitted cost invoice lines of the Dossier, in company currency."""
+	invoice = frappe.qb.DocType("Purchase Invoice")
+	line = frappe.qb.DocType("Purchase Invoice Item")
+	query = (
+		frappe.qb.from_(line)
+		.join(invoice)
+		.on(line.parent == invoice.name)
+		.select(
+			line.type_frais_importation.as_("type_frais"),
+			line.parent.as_("invoice"),
+			line.expense_account,
+			line.base_net_amount,
+			invoice.claimed_landed_cost_amount.as_("claimed"),
+		)
+		.where(
+			(invoice.docstatus == 1)
+			& (invoice.dossier_importation == dossier)
+			& (line.type_frais_importation.isnotnull())
+			& (line.type_frais_importation != "")
+		)
+		.orderby(invoice.posting_date)
+		.orderby(invoice.creation)
+	)
+	if ignore_invoice:
+		query = query.where(invoice.name != ignore_invoice)
+	return query.run(as_dict=True)
+
+
+def refresh_costs(dossier: str, ignore_invoice: str | None = None) -> None:
+	"""Actual and posted amounts of the cost lines, from the submitted cost invoices.
+
+	A cost type with an invoice but no line on the Dossier gets a line with the type's default
+	method. `couts_finalises` is set when a voucher is submitted and no cost invoice is left
+	unclaimed. The save sets `from_linked_document`, which skips the user guards on the item lines.
+	"""
+	doc = frappe.get_doc("Dossier Importation", dossier)
+	cost_lines = _cost_lines(dossier, ignore_invoice)
+	actual: dict[str, float] = {}
+	posted: dict[str, float] = {}
+	for entry in cost_lines:
+		actual[entry.type_frais] = actual.get(entry.type_frais, 0) + flt(entry.base_net_amount)
+		if flt(entry.claimed) > 0:
+			posted[entry.type_frais] = posted.get(entry.type_frais, 0) + flt(entry.base_net_amount)
+	rows = {row.type_frais: row for row in doc.frais}
+	for type_frais in actual:
+		if type_frais not in rows:
+			rows[type_frais] = doc.append("frais", {"type_frais": type_frais})
+	for type_frais, row in rows.items():
+		row.montant_reel = flt(actual.get(type_frais, 0), row.precision("montant_reel"))
+		row.montant_comptabilise = flt(posted.get(type_frais, 0), row.precision("montant_comptabilise"))
+	has_voucher = bool(
+		frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 1})
+	)
+	unclaimed = any(flt(entry.claimed) <= 0 for entry in cost_lines)
+	doc.couts_finalises = 1 if has_voucher and not unclaimed else 0
+	doc.flags.from_linked_document = True
+	doc.save(ignore_permissions=True)
+
+
+def invoice_validate(doc, method=None) -> None:
+	"""A cost line needs a Dossier of the same company, and a stock invoice cannot carry one."""
+	if not any(row.get("type_frais_importation") for row in doc.get("items") or []):
+		return
+	if not doc.get("dossier_importation"):
+		frappe.throw(
+			_("Une ligne de frais d'importation demande un dossier d'importation sur la facture."),
+			title=_("Dossier manquant"),
+		)
+	if doc.get("update_stock"):
+		frappe.throw(
+			_("Une facture qui met à jour le stock ne peut pas porter de ligne de frais d'importation."),
+			title=_("Facture de stock"),
+		)
+	company = frappe.db.get_value("Dossier Importation", doc.dossier_importation, "company")
+	if company != doc.company:
+		frappe.throw(
+			_("Le dossier {0} appartient à la société {1}, pas à {2}.").format(
+				frappe.bold(doc.dossier_importation), frappe.bold(company), frappe.bold(doc.company)
+			),
+			title=_("Société différente"),
+		)
+
+
+def invoice_on_submit(doc, method=None) -> None:
+	if doc.get("dossier_importation") and any(r.get("type_frais_importation") for r in doc.items):
+		refresh_costs(doc.dossier_importation)
+
+
+def invoice_on_cancel(doc, method=None) -> None:
+	if doc.get("dossier_importation") and any(r.get("type_frais_importation") for r in doc.items):
+		refresh_costs(doc.dossier_importation, ignore_invoice=doc.name)

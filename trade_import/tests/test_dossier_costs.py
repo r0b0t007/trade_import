@@ -2,7 +2,7 @@ import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils import flt
 
-from trade_import.tests.test_dossier_importation import DossierTestCase
+from trade_import.tests.test_dossier_importation import DossierTestCase, make_supplier
 
 SHIPPED = {
 	"Fret international": "Poids",
@@ -79,3 +79,136 @@ class TestCostLines(DossierTestCase):
 		dossier.append("frais", {"type_frais": "Fret international"})
 		dossier.save()
 		self.assertEqual(dossier.frais[0].methode, "Poids")
+
+
+class CostTestCase(DossierTestCase):
+	def setUp(self):
+		super().setUp()
+		# a cost invoice may carry the same freight item on several lines (one per cost type)
+		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 1)
+		self.forwarder = make_supplier("_Test DI Forwarder", self.company_currency)
+		if not frappe.db.exists("Item", "_Test DI Freight"):
+			frappe.get_doc(
+				{
+					"doctype": "Item",
+					"item_code": "_Test DI Freight",
+					"item_name": "_Test DI Freight",
+					"item_group": frappe.db.get_value("Item", self.item_code, "item_group"),
+					"stock_uom": frappe.db.get_value("Item", self.item_code, "stock_uom"),
+					"is_stock_item": 0,
+				}
+			).insert(ignore_permissions=True)
+
+	def received_dossier(self, qty=100):
+		"""A Dossier with one order line fully received (100 x 2.5 EUR at 10.8)."""
+		from trade_import.dossier import api
+
+		order = self.order(qty=qty)
+		dossier = self.dossier()
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
+		receipt.submit()
+		dossier.reload()
+		return dossier
+
+	def cost_invoice(self, dossier, *lines, submit=True, **fields):
+		"""A cost invoice from the forwarder: lines are (cost type, amount)."""
+		cost_center = frappe.get_cached_value("Company", self.company, "cost_center")
+		expense = frappe.get_cached_value("Company", self.company, "default_expense_account")
+		invoice = frappe.get_doc(
+			{
+				"doctype": "Purchase Invoice",
+				"supplier": self.forwarder,
+				"company": self.company,
+				"currency": self.company_currency,
+				"bill_no": "_TEST-DI",
+				"dossier_importation": dossier.name if dossier else None,
+				"items": [
+					{
+						"item_code": "_Test DI Freight",
+						"qty": 1,
+						"rate": amount,
+						"expense_account": expense,
+						"cost_center": cost_center,
+						"type_frais_importation": type_frais,
+					}
+					for type_frais, amount in lines
+				],
+				**fields,
+			}
+		).insert()
+		if submit:
+			invoice.submit()
+		return invoice
+
+
+class TestCostInvoices(CostTestCase):
+	def test_a_submitted_cost_invoice_sets_the_actual_amount_and_adds_the_line(self):
+		dossier = self.received_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400), ("Assurance", 30))
+		dossier.reload()
+		rows = {r.type_frais: r for r in dossier.frais}
+		self.assertEqual(flt(rows["Fret international"].montant_reel), 400)
+		self.assertEqual(rows["Fret international"].methode, "Poids")  # the type's default
+		self.assertEqual(flt(rows["Assurance"].montant_reel), 30)
+		self.assertEqual(flt(dossier.total_frais_reel), 430)
+
+	def test_several_invoices_add_up_and_a_cancel_takes_one_away(self):
+		dossier = self.received_dossier()
+		first = self.cost_invoice(dossier, ("Assurance", 30))
+		self.cost_invoice(dossier, ("Assurance", 20))
+		dossier.reload()
+		self.assertEqual(flt(dossier.frais[0].montant_reel), 50)
+		first.cancel()
+		dossier.reload()
+		self.assertEqual(flt(dossier.frais[0].montant_reel), 20)
+
+	def test_an_estimate_is_kept_next_to_the_actual(self):
+		dossier = self.received_dossier()
+		dossier.append("frais", {"type_frais": "Assurance", "methode": "Valeur", "montant_estime": 25})
+		dossier.save()
+		self.cost_invoice(dossier, ("Assurance", 30))
+		dossier.reload()
+		self.assertEqual(
+			(
+				flt(dossier.frais[0].montant_estime),
+				flt(dossier.frais[0].montant_reel),
+				flt(dossier.frais[0].ecart),
+			),
+			(25, 30, 5),
+		)
+
+	def test_a_draft_invoice_does_not_count(self):
+		dossier = self.received_dossier()
+		self.cost_invoice(dossier, ("Assurance", 30), submit=False)
+		dossier.reload()
+		self.assertEqual(len(dossier.frais), 0)
+
+	def test_a_cost_line_needs_a_dossier(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "dossier"):
+			self.cost_invoice(None, ("Assurance", 30))
+
+	def test_the_dossier_must_be_of_the_same_company(self):
+		other = frappe.get_doc(
+			{
+				"doctype": "Company",
+				"company_name": "_Test DI Other",
+				"abbr": "TDO",
+				"default_currency": self.company_currency,
+				"country": frappe.db.get_value("Company", self.company, "country"),
+			}
+		).insert(ignore_permissions=True)
+		dossier = frappe.get_doc({"doctype": "Dossier Importation", "company": other.name}).insert()
+		with self.assertRaisesRegex(frappe.ValidationError, "société"):
+			self.cost_invoice(dossier, ("Assurance", 30))
+
+	def test_a_stock_invoice_cannot_carry_cost_lines(self):
+		dossier = self.received_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "stock"):
+			self.cost_invoice(dossier, ("Assurance", 30), update_stock=1)
+
+	def test_an_invoice_without_cost_lines_is_left_alone(self):
+		dossier = self.received_dossier()
+		self.cost_invoice(dossier, (None, 30))
+		dossier.reload()
+		self.assertEqual(len(dossier.frais), 0)

@@ -118,6 +118,7 @@ def status_of(doc) -> str:
 		bool(doc.date_depart_reelle),
 		bool(doc.date_arrivee_reelle),
 		all_received,
+		bool(doc.couts_finalises),
 		doc.status,
 	)
 

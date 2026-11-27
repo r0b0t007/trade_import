@@ -17,18 +17,20 @@ STATUS_CLOSED = "Clôturé"
 FROM_LIST = "Liste de colisage"
 FROM_ITEM = "Fiche article"
 
-# Set by the cost steps (later PRs), never taken away by the dates and receipts.
-_LATER_STATUSES = (STATUS_FINALISED, STATUS_CLOSED)
-
 
 def compute_status(
-	has_lines: bool, departed: bool, arrived: bool, all_received: bool, current: str | None
+	has_lines: bool,
+	departed: bool,
+	arrived: bool,
+	all_received: bool,
+	finalised: bool,
+	current: str | None,
 ) -> str:
-	"""The status the dates and receipts give. A finalised or closed Dossier keeps its status."""
-	if current in _LATER_STATUSES:
+	"""The status the dates, receipts and cost vouchers give. A closed Dossier keeps its status."""
+	if current == STATUS_CLOSED:
 		return current
 	if all_received and has_lines:
-		return STATUS_RECEIVED
+		return STATUS_FINALISED if finalised else STATUS_RECEIVED
 	if arrived:
 		return STATUS_IN_CUSTOMS
 	if departed:
