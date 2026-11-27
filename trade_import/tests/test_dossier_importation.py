@@ -765,3 +765,70 @@ class TestReceipts(DossierTestCase):
 		self.assertFalse(self.purchase_return(receipt).dossier_importation)
 
 	# Cancelling after the order is Closed is not tested here: ERPNext refuses it before our hook runs.
+
+
+class TestReceptionRows(DossierTestCase):
+	def receive(self, dossier, qty, rate):
+		"""Create the draft receipt for what is left on the Dossier, set its qty and rate, submit it."""
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
+		receipt.items[0].qty = qty
+		receipt.items[0].received_qty = qty
+		receipt.conversion_rate = rate
+		receipt.save()
+		receipt.submit()
+		return receipt
+
+	def loaded(self, order):
+		dossier = self.dossier()
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		dossier.reload()
+		return dossier
+
+	def test_a_submitted_receipt_adds_one_row_per_receipt_item(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		receipt = self.receive(dossier, 100, 11.0)
+		dossier.reload()
+		self.assertEqual(len(dossier.receptions), 1)
+		row = dossier.receptions[0]
+		self.assertEqual(row.purchase_receipt, receipt.name)
+		self.assertEqual(row.purchase_receipt_item, receipt.items[0].name)
+		self.assertEqual(flt(row.qty), 100)
+		self.assertEqual(flt(row.base_net_amount), 2750)  # 100 x 2.5 x 11.0
+
+	def test_lots_at_different_rates_keep_each_lot_value(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		self.receive(dossier, 60, 11.0)
+		self.receive(dossier, 40, 11.2)
+		dossier.reload()
+		self.assertEqual([flt(r.base_net_amount) for r in dossier.receptions], [1650, 1120])
+		# The line is worth what ERPNext booked (1650 + 1120), not 100 x 2.5 x 11.2.
+		self.assertEqual(flt(dossier.articles[0].valeur_mad), 2770)
+
+	def test_packing_figures_follow_the_received_share(self):
+		# Orders and receipts copy the item's weight UOM, and the test site has no "Kg" UOM.
+		if not frappe.db.exists("UOM", "Kg"):
+			frappe.get_doc({"doctype": "UOM", "uom_name": "Kg"}).insert()
+		frappe.db.set_value(
+			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
+		)
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		self.receive(dossier, 60, 11.0)
+		self.receive(dossier, 40, 11.0)
+		dossier.reload()
+		self.assertEqual([flt(r.poids_kg) for r in dossier.receptions], [120, 80])
+		self.assertEqual([flt(r.volume_m3, 6) for r in dossier.receptions], [0.6, 0.4])
+
+	def test_the_unreceived_part_is_valued_at_the_order_price(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		self.receive(dossier, 60, 11.0)
+		dossier.reload()
+		# 60 received at 11.0 (1650) + 40 still to come at 2.5 x the line's rate (11.0).
+		self.assertEqual(flt(dossier.articles[0].valeur_mad), 1650 + 40 * 2.5 * 11.0)
+
+	def test_cancelling_a_receipt_removes_its_rows(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		receipt = self.receive(dossier, 100, 11.0)
+		receipt.cancel()
+		dossier.reload()
+		self.assertEqual(len(dossier.receptions), 0)
+		self.assertEqual(flt(dossier.articles[0].valeur_mad), 2700)  # back to the order's rate

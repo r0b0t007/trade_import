@@ -37,6 +37,17 @@ def prepare_lines(doc) -> None:
 				title=_("Taux de change manquant"),
 			)
 		row.valeur_mad = flt(row.amount * row.exchange_rate, row.precision("valeur_mad"))
+		received_rows = [
+			r for r in doc.get("receptions") or [] if r.purchase_order_item == row.purchase_order_item
+		]
+		if row.purchase_order_item and received_rows:
+			# What ERPNext booked for the received lots, plus the part still to come at the line's price.
+			received_value = sum(flt(r.base_net_amount) for r in received_rows)
+			still_to_come = max(flt(row.qty) - flt(row.received_qty), 0)
+			row.valeur_mad = flt(
+				received_value + still_to_come * flt(row.rate) * flt(row.exchange_rate),
+				row.precision("valeur_mad"),
+			)
 		item = items.get(row.item_code)
 		unit_weight = unit_weight_kg(item.weight_per_unit, item.weight_uom) if item else 0
 		unit_volume = flt(item.volume_par_unite) if item else 0

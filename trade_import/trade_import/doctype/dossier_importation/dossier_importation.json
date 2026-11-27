@@ -12,7 +12,7 @@
   "column_break_dates", "date_depart_reelle", "date_arrivee_reelle", "date_dedouanement_reelle", "date_reception_reelle",
   "section_pieces", "proforma", "facture_commerciale", "liste_colisage", "column_break_pieces", "bl_awb_fichier", "dum_fichier",
   "section_remarques", "remarques",
-  "tab_articles", "articles", "section_totaux", "total_valeur_mad", "column_break_totaux", "total_poids_kg", "total_volume_m3"
+  "tab_articles", "articles", "section_receptions", "receptions", "section_totaux", "total_valeur_mad", "column_break_totaux", "total_poids_kg", "total_volume_m3"
  ],
  "fields": [
   {"fieldname": "tab_expedition", "fieldtype": "Tab Break", "label": "Expédition"},
@@ -53,6 +53,8 @@
   {"fieldname": "remarques", "fieldtype": "Text Editor", "label": "Remarques"},
   {"fieldname": "tab_articles", "fieldtype": "Tab Break", "label": "Articles"},
   {"fieldname": "articles", "fieldtype": "Table", "label": "Articles", "options": "Dossier Importation Article"},
+  {"fieldname": "section_receptions", "fieldtype": "Section Break", "label": "Réceptions"},
+  {"fieldname": "receptions", "fieldtype": "Table", "label": "Lignes reçues", "options": "Dossier Importation Reception", "read_only": 1},
   {"fieldname": "section_totaux", "fieldtype": "Section Break", "label": "Totaux"},
   {"fieldname": "total_valeur_mad", "fieldtype": "Currency", "label": "Valeur des marchandises", "options": "Company:company:default_currency", "read_only": 1},
   {"fieldname": "column_break_totaux", "fieldtype": "Column Break"},
