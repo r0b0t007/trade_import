@@ -1,0 +1,29 @@
+{
+ "actions": [],
+ "creation": "2026-11-27 09:00:00",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": ["type_frais", "methode", "montant_estime", "montant_reel", "ecart", "montant_comptabilise", "repartition"],
+ "fields": [
+  {"fieldname": "type_frais", "fieldtype": "Link", "in_list_view": 1, "label": "Type de frais", "options": "Type Frais Importation", "reqd": 1},
+  {"fieldname": "methode", "fieldtype": "Select", "in_list_view": 1, "label": "Répartition", "options": "\nValeur\nQuantité\nPoids\nVolume\nPourcentage\nMontant manuel"},
+  {"default": "0", "fieldname": "montant_estime", "fieldtype": "Currency", "in_list_view": 1, "label": "Estimé", "options": "Company:company:default_currency"},
+  {"default": "0", "fieldname": "montant_reel", "fieldtype": "Currency", "in_list_view": 1, "label": "Réel", "options": "Company:company:default_currency", "read_only": 1},
+  {"default": "0", "fieldname": "ecart", "fieldtype": "Currency", "in_list_view": 1, "label": "Écart", "options": "Company:company:default_currency", "read_only": 1},
+  {"default": "0", "fieldname": "montant_comptabilise", "fieldtype": "Currency", "label": "Comptabilisé", "options": "Company:company:default_currency", "read_only": 1},
+  {"fieldname": "repartition", "fieldtype": "Long Text", "hidden": 1, "label": "Répartition (JSON)"}
+ ],
+ "index_web_pages_for_search": 1,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-11-27 09:00:00",
+ "modified_by": "Administrator",
+ "module": "Trade Import",
+ "name": "Dossier Importation Frais",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

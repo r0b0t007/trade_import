@@ -49,11 +49,18 @@ One document per shipment (one container or air consignment) that the import tea
   - amount in the order currency;
   - **value in MAD**: the company currency, at the order's rate until the receipt, then at the receipt's rate.
 - **Packing list:** gross weight (kg) and volume (m³). When empty, filled from the item card × stock qty, with a "source" flag (Liste de colisage / Fiche article). A figure typed on a line marked "Fiche article" turns it into "Liste de colisage"; an unedited "Fiche article" line follows the item card again at every save. The item card's unit weight is used only when it is in kilograms (or has no unit).
-- **Receipt:** received qty and the last receipt. A line received in several receipts shows the total and the last one; the receipts themselves are found from the Purchase Receipt Item rows. (PR 2 adds one row per receipt item, with its own value, for cost splits.)
+- **Receipt:** received qty and the last receipt. A line received in several receipts shows the total and the last one; the receipts themselves are in the Reception table below.
+- **Line value rule:** the value of a line is its received lots at their booked value (the receipt's rate) plus the rest at the order price.
 - **Cost results** (read-only):
   - estimated and actual cost share;
   - landed cost per stock unit, estimated and actual.
 - **Pricing** (read-only): current selling price (from the selected price list), suggested price at the target margin.
+
+### Dossier Importation Reception (child table)
+
+- One row per received purchase receipt item: order line, receipt, receipt item, item, qty, stock qty, value in MAD (the booked net amount), weight (kg) and volume (m³).
+- The weight and volume of an Article line are split over its receipt rows by received quantity, on every save.
+- The cost splits and the voucher work on these rows, not on the Article rows.
 
 ### Dossier Importation Frais (child table)
 
@@ -62,12 +69,13 @@ One document per shipment (one container or air consignment) that the import tea
   - estimated amount in MAD;
   - actual amount in MAD (read-only, the sum of the linked purchase invoice lines);
   - difference;
-  - "keep the estimate" checkbox, for a cost that will never be invoiced.
-- **Manual and percentage splits:** a JSON field of item row → percentage or amount, edited in a small dialog.
+  - the amount already posted through a voucher.
+- **Manual and percentage splits:** a JSON field of purchase receipt item → percentage or amount, edited in a small dialog.
 
 ### Type de frais d'importation (DocType)
 
-- **Fields:** name, default split method, and the default expense item used on cost invoices.
+- **DocType name:** `Type Frais Importation`.
+- **Fields:** name, default split method, "Autorisé en espèces" and a description.
 - **Fixtures:** Fret international (poids), Assurance (valeur), Droits de douane (valeur), Transit / dédouanement (valeur), Magasinage / frais de port (volume), Transport local (poids), Frais bancaires (valeur), Commission (valeur), Autre (valeur).
 
 ### Custom Fields (exported to fixtures)
@@ -94,18 +102,19 @@ The steps are: Brouillon → Commandé → En transit → En dédouanement → R
 | En transit | The actual departure date is set. |
 | En dédouanement | The actual arrival date is set. |
 | Réceptionné | Every line is fully received. |
-| Coûts finalisés | A submitted Landed Cost Voucher covers every cost line. |
-| Clôturé | Set by hand. Allowed only from "Coûts finalisés", with no linked document left in draft. |
+| Coûts finalisés | Computed: every line is received, a Landed Cost Voucher is submitted, and no cost invoice is left unclaimed. |
+| Clôturé | Set by the "Clôturer le dossier" button. Allowed only from "Coûts finalisés", with no linked document left in draft. |
 
 - The status is computed on save from the dates and the linked documents.
-- The status is always computed, so nothing is moved by hand. A finalised or closed Dossier keeps its status (set by the cost step and by closing, in later PRs).
-- Cancelling a linked Landed Cost Voucher sends the status back to "Réceptionné".
+- Except for "Clôturé", the status is always computed, so nothing is moved by hand. A closed Dossier keeps its status.
+- The server owns what it computes. A user save (form or REST API) takes the status, "Coûts finalisés", the Reception rows, the received figures of the Article rows, and the actual and posted amounts of the cost lines from the saved Dossier. Only the receipts, invoices, vouchers, cash entries and "Clôturer le dossier" change them. A closed Dossier refuses any user save. A cost line with an actual or posted amount, and a received Article row, cannot be removed.
+- Cancelling a linked Landed Cost Voucher, or submitting a late cost invoice, sends the status back to "Réceptionné".
 
 ## Flows
 
 ### 1. Récupérer les commandes
 
-- A dialog lists the open purchase order lines: submitted orders the user may read, not fully received, not already in another Dossier for the same quantity. Drop-ship lines, subcontracted orders and non-stock items are not listed.
+- A dialog lists the open purchase order lines: submitted orders the user may read, not fully received, not already in another Dossier for the same quantity. Drop-ship lines, subcontracted orders, non-stock items and fixed assets are not listed: only stock items enter a Dossier (owner decision 2026-11-28), and adding another line is refused in French. Services and equipment for the company's own use are bought outside the Dossier.
 - A line can be in one Dossier row only; adding it again raises that row's quantity. A row's quantity must be above zero and not below what is received.
 - It filters by supplier and company.
 - The chosen lines become Article rows, and the order and order lines get the Dossier link (the latest Dossier that took the line; the Article rows are the record).
@@ -120,7 +129,8 @@ The steps are: Brouillon → Commandé → En transit → En dédouanement → R
 ### 3. Cost invoices
 
 - Each cost (forwarder, customs, transport, bank) is a normal Purchase Invoice with the Dossier set.
-- Each invoice line names its cost type, with ERPNext's "Expenses Included In Valuation" account by default.
+- Each invoice line names its cost type and keeps the expense account the user gives it (an Expense account; see "Built in PR 2"). A cash cost defaults to the first "Expenses Included In Valuation" account. On a submitted cost invoice, the expense account of a cost line cannot change.
+- The cost lines of an invoice that is not a credit note must add up to more than zero.
 - On submit or cancel of such an invoice, a doc_event recomputes each cost line's actual amount: the sum, in MAD, of the submitted invoice lines with that cost type. A cost type with no cost line on the Dossier is added as a new line, using the type's default method.
 - The supplier's goods invoice can carry the Dossier link for reference. Its lines have no cost type, so it does not count as a cost.
 
@@ -128,19 +138,20 @@ The steps are: Brouillon → Commandé → En transit → En dédouanement → R
 
 **Allowed when:**
 - every line is received. A line may be received in several receipts. When less was shipped than ordered, the user lowers the line quantity to what was shipped first; the rest of the order line stays open for another Dossier;
-- every cost line has an actual amount, or is marked "keep the estimate".
+- the Dossier is not closed, has no draft voucher, and has at least one submitted cost invoice not yet claimed by a voucher (or a cost entry or credit note to net).
 
 **Steps:**
-1. Compute each cost line's share per Article row (see Split engine). An actual amount is used when present, otherwise the kept estimate.
-2. Create the Landed Cost Voucher:
+1. Group the unclaimed cost invoice lines by cost type and expense account.
+2. Compute each cost type's share per received item (see Split engine), with the type's method or the one set on its cost line.
+3. Create the Landed Cost Voucher:
    - its purchase receipts table lists the Dossier's receipts;
-   - one item row per received receipt item. When a line was received in several receipts, its share is split between them by received quantity;
+   - one item row per received receipt item;
    - the charges are grouped by expense account;
-   - the vendor invoices table lists the linked cost invoices;
-   - "Distribute Manually", with `applicable_charges` per item row set from step 1.
-3. Save it as a draft linked to the Dossier and open it for review. The user submits it.
+   - the vendor invoices table lists the cost invoices;
+   - "Distribute Manually", with `applicable_charges` per item row set from step 2.
+4. Save it as a draft linked to the Dossier and open it for review. The user submits it.
 
-**Late costs:** a later run finds the cost already covered by submitted vouchers linked to the Dossier, and creates a voucher for the difference only.
+A late invoice gets its own voucher: a later run takes only the invoices not yet claimed.
 
 ### 5. Prix
 
@@ -155,15 +166,15 @@ The steps are: Brouillon → Commandé → En transit → En dédouanement → R
 
 ## Split engine
 
-A pure Python module, `trade_import/landed_cost_split.py`, with no database access:
+A pure Python module, `trade_import/dossier/split.py`, with no database access:
 
-- **Input:** the Article rows (key, value in MAD, stock qty, weight, volume), the cost amount, the method, and the manual or percentage values.
+- **Input:** the Reception rows of stock items (key = purchase receipt item, value in MAD, stock qty, weight, volume), the cost amount, the method, and the manual or percentage values.
 - **Output:** the amount per row key.
 - **Methods:**
   - value, quantity, weight and volume are proportional to that field;
-  - percentage uses the given percentages, which must add up to 100 (tolerance 0.01);
+  - percentage uses the given percentages, which must add up to 100 (tolerance 0.0001);
   - manual uses the given amounts, which must add up to the cost.
-- **Rounding:** each share is rounded to the currency precision, and the remainder goes to the row with the largest basis. The shares then add up exactly to the cost.
+- **Rounding:** the cost is rounded half-up to the currency precision, then split by the largest-remainder method: each row gets its share rounded down to the cent, and the cents left go to the rows with the largest remainders (ties to the larger basis, then the first row). The shares then add up exactly to the cost.
 - **Errors (raised, with a French message for the form):**
   - the basis total is zero (for example a weight split with every weight empty);
   - percentages or manual amounts don't add up;
@@ -208,7 +219,7 @@ A pure Python module, `trade_import/landed_cost_split.py`, with no database acce
 - A purchase order line can't be pulled into a second Dossier for more than its remaining quantity.
 - "Finaliser" refuses with a clear message:
   - when a line isn't received;
-  - when a cost line has neither an actual amount nor "keep the estimate";
+  - when no cost invoice is left to claim;
   - when the split engine reports an error.
 - No core edits:
   - the Custom Fields are fixtures;
@@ -223,7 +234,7 @@ All with fictional data, on a test company with the Standard chart and perpetual
 **Split engine (unit tests):**
 - each method;
 - exact totals after rounding;
-- the remainder going to the largest row;
+- the leftover cents going to the largest remainders;
 - the error cases.
 
 **Weight and volume fallback:** from the item card, and the "source" flag.
@@ -245,14 +256,28 @@ All with fictional data, on a test company with the Standard chart and perpetual
 - closing refused while a document is still a draft;
 - the price suggestion, and the price list update for the ticked rows only.
 
-**Sites:** `generic.localhost`, `marone.localhost` and CI. Reviews: `frappe-reviewer` and `accounting-checker`, since this touches stock valuation.
+**Sites:** `generic.localhost`, the tenant site and CI. Reviews: `frappe-reviewer` and `accounting-checker`, since this touches stock valuation.
+
+## Built in PR 2
+
+- **Cost lines:** only on Expense accounts, not Depreciation, Round Off or Stock Adjustment. Tax accounts are refused with the import-TVA message. One cost line per cost type.
+- **Credit notes of a forwarder:** netted in the next voucher and listed in `avoirs_frais`. They cannot be cancelled while a submitted voucher covers them, and keep the account and the Dossier of the invoice they return.
+- **Vouchers:** one draft at a time. Checked against the plan at save and at submit, with every charge row in company currency, and the Dossier row locked so two vouchers cannot cover the same cost. Cancelled newest first. Not created or cancelled on a closed Dossier. A negative total needs one charge account. A cancelled voucher can be amended: the copy keeps its Dossier and lists.
+- **Cash costs:** a Journal Entry of type "Cash Entry" with a cost type allowed in cash ("Autorisé en espèces", shipped for Magasinage / frais de port, Transport local and Autre), a description and an uploaded receipt. One expense debit line and a credit to a Cash or Bank account, in the company currency, no future date. It cannot be reversed, and can be cancelled only after its voucher. Listed in `entrees_especes`. The user needs their own Journal Entry rights.
+- **Split engine:** Decimal arithmetic, half-up rounding, largest remainder. Manual and percentage splits are keyed by purchase receipt item, over stock rows only.
+- **French:** source strings are French. `translations/fr.csv` gives French names to the module, the DocTypes and the report; a test fails when a new one has none. The split engine's messages are translatable.
+- **Open follow-ups:**
+  - deleting a cash receipt File is not blocked;
+  - a receipt File is not tied to one cost (Frappe attaches it to the entry on save, or gives the entry its own copy);
+  - fixtures reset a tenant's `autorise_especes` and `methode_par_defaut` on migrate;
+  - accountant questions are parked.
 
 ## Delivery
 
 Three PRs, each usable on its own:
 
 1. Dossier, Article lines, Custom Fields, Récupérer les commandes, Créer la réception, statuses.
-2. Cost types, Frais lines, cost invoice tracking, the split engine, Finaliser les coûts (Landed Cost Voucher).
+2. Cost types, Frais lines, cost invoices and credit notes, cash costs, the split engine, Finaliser les coûts (Landed Cost Voucher), the Coûts tab. Built, see "Built in PR 2".
 3. Pricing, the two reports, the role and permissions.
 
 **Estimate:** 28 to 36 h. CHW-106's original 16 to 24 h didn't include the split engine or pricing.

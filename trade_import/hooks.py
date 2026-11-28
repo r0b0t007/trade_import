@@ -27,6 +27,33 @@ fixtures = [
 					"Purchase Receipt-dossier_importation",
 					"Purchase Invoice-dossier_importation",
 					"Item-volume_par_unite",
+					"Purchase Invoice Item-type_frais_importation",
+					"Landed Cost Voucher-dossier_importation",
+					"Landed Cost Voucher-avoirs_frais",
+					"Landed Cost Voucher-entrees_especes",
+					"Journal Entry-dossier_importation",
+					"Journal Entry-type_frais_importation",
+					"Journal Entry-justificatif",
+				],
+			]
+		],
+	},
+	{
+		"dt": "Type Frais Importation",
+		"filters": [
+			[
+				"name",
+				"in",
+				[
+					"Fret international",
+					"Assurance",
+					"Droits de douane",
+					"Transit / dédouanement",
+					"Magasinage / frais de port",
+					"Transport local",
+					"Frais bancaires",
+					"Commission",
+					"Autre",
 				],
 			]
 		],
@@ -198,15 +225,27 @@ doc_events = {
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
 	},
 	"Purchase Receipt": {
-		"validate": "trade_import.dossier_flow.link_purchase_document",
+		"validate": "trade_import.dossier.receipts.link_purchase_document",
 		"on_submit": [
 			"trade_import.stock_comptable.on_submit_stock_voucher",
-			"trade_import.dossier_flow.receipt_on_submit",
+			"trade_import.dossier.receipts.receipt_on_submit",
 		],
 		"on_cancel": [
 			"trade_import.stock_comptable.on_cancel_stock_voucher",
-			"trade_import.dossier_flow.receipt_on_cancel",
+			"trade_import.dossier.receipts.receipt_on_cancel",
 		],
+	},
+	"Landed Cost Voucher": {
+		"validate": "trade_import.dossier.costs.voucher_validate",
+		"before_cancel": "trade_import.dossier.costs.voucher_before_cancel",
+		"on_submit": "trade_import.dossier.costs.voucher_on_submit",
+		"on_cancel": "trade_import.dossier.costs.voucher_on_cancel",
+	},
+	"Journal Entry": {
+		"validate": "trade_import.dossier.costs.cash_entry_validate",
+		"before_cancel": "trade_import.dossier.costs.cash_entry_before_cancel",
+		"on_submit": "trade_import.dossier.costs.cash_entry_on_submit",
+		"on_cancel": "trade_import.dossier.costs.cash_entry_on_cancel",
 	},
 	"Stock Entry": {
 		"on_submit": "trade_import.stock_comptable.on_submit_stock_voucher",
@@ -215,9 +254,20 @@ doc_events = {
 	# Other vouchers that move real stock outside the Delivery Note. The mirror reads their
 	# Stock Ledger Entries, so a Purchase Invoice without update stock posts nothing.
 	"Purchase Invoice": {
-		"validate": "trade_import.dossier_flow.link_purchase_document",
-		"on_submit": "trade_import.stock_comptable.on_submit_stock_voucher",
-		"on_cancel": "trade_import.stock_comptable.on_cancel_stock_voucher",
+		"validate": [
+			"trade_import.dossier.receipts.link_purchase_document",
+			"trade_import.dossier.costs.invoice_validate",
+		],
+		"before_update_after_submit": "trade_import.dossier.costs.invoice_before_update_after_submit",
+		"before_cancel": "trade_import.dossier.costs.invoice_before_cancel",
+		"on_submit": [
+			"trade_import.stock_comptable.on_submit_stock_voucher",
+			"trade_import.dossier.costs.invoice_on_submit",
+		],
+		"on_cancel": [
+			"trade_import.stock_comptable.on_cancel_stock_voucher",
+			"trade_import.dossier.costs.invoice_on_cancel",
+		],
 	},
 	"Subcontracting Receipt": {
 		"on_submit": "trade_import.stock_comptable.on_submit_stock_voucher",

@@ -4,8 +4,8 @@ import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, flt, nowdate
 
-from trade_import import dossier_flow as flow
 from trade_import import foreign_payables
+from trade_import.dossier import api, lines, receipts, rules
 from trade_import.tests.test_stock_comptable import _ensure_test_master_data
 
 SAVEPOINT = "test_dossier_flow"
@@ -168,35 +168,35 @@ class TestDossierValidation(DossierTestCase):
 		row = dossier.articles[0]
 		self.assertEqual(flt(row.poids_kg), 150)
 		self.assertEqual(flt(row.volume_m3, 6), 0.2)
-		self.assertEqual(row.source_colisage, flow.FROM_ITEM)
+		self.assertEqual(row.source_colisage, rules.FROM_ITEM)
 		self.assertEqual(flt(dossier.total_poids_kg), 150)
 
 	def test_values_from_the_packing_list_are_kept(self):
 		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 1.5, "weight_uom": "Kg"})
 		dossier = self.dossier(poids_kg=130)
 		self.assertEqual(flt(dossier.articles[0].poids_kg), 130)
-		self.assertEqual(dossier.articles[0].source_colisage, flow.FROM_LIST)
+		self.assertEqual(dossier.articles[0].source_colisage, rules.FROM_LIST)
 
 	def test_status_follows_the_dates(self):
 		dossier = frappe.get_doc({"doctype": "Dossier Importation", "company": self.company}).insert()
-		self.assertEqual(dossier.status, flow.STATUS_DRAFT)
+		self.assertEqual(dossier.status, rules.STATUS_DRAFT)
 		dossier = self.dossier()
-		self.assertEqual(dossier.status, flow.STATUS_ORDERED)
+		self.assertEqual(dossier.status, rules.STATUS_ORDERED)
 		dossier.date_depart_reelle = nowdate()
 		dossier.save()
-		self.assertEqual(dossier.status, flow.STATUS_IN_TRANSIT)
+		self.assertEqual(dossier.status, rules.STATUS_IN_TRANSIT)
 		dossier.date_arrivee_reelle = nowdate()
 		dossier.save()
-		self.assertEqual(dossier.status, flow.STATUS_IN_CUSTOMS)
+		self.assertEqual(dossier.status, rules.STATUS_IN_CUSTOMS)
 
 	def test_typed_weight_survives_a_resave(self):
 		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 1.5, "weight_uom": "Kg"})
 		dossier = self.dossier()
-		self.assertEqual(dossier.articles[0].source_colisage, flow.FROM_ITEM)
+		self.assertEqual(dossier.articles[0].source_colisage, rules.FROM_ITEM)
 		dossier.articles[0].poids_kg = 130
 		dossier.save()
 		self.assertEqual(flt(dossier.articles[0].poids_kg), 130)
-		self.assertEqual(dossier.articles[0].source_colisage, flow.FROM_LIST)
+		self.assertEqual(dossier.articles[0].source_colisage, rules.FROM_LIST)
 
 	def test_item_card_line_follows_a_quantity_change(self):
 		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 1.5, "weight_uom": "Kg"})
@@ -204,7 +204,7 @@ class TestDossierValidation(DossierTestCase):
 		dossier.articles[0].qty = 200
 		dossier.save()
 		self.assertEqual(flt(dossier.articles[0].poids_kg), 300)
-		self.assertEqual(dossier.articles[0].source_colisage, flow.FROM_ITEM)
+		self.assertEqual(dossier.articles[0].source_colisage, rules.FROM_ITEM)
 
 	def test_a_missing_exchange_rate_is_refused(self):
 		with self.assertRaisesRegex(frappe.ValidationError, "taux de change"):
@@ -241,14 +241,14 @@ class TestDossierValidation(DossierTestCase):
 		)  # over-receipt, skips validate
 		line = row.purchase_order_item
 		# order 1000: 50 taken (the received quantity outweighs the 30)
-		self.assertEqual(flt(flow.available_qty([line])[line]), 950)
+		self.assertEqual(flt(lines.available_qty([line])[line]), 950)
 
 	def test_the_value_follows_the_net_price_of_the_order(self):
 		order = self.order(qty=100, price=2.5, additional_discount_percentage=10)
 		line = order.items[0]
 		self.assertEqual(flt(line.net_rate, 4), 2.25)
 		dossier = frappe.get_doc({"doctype": "Dossier Importation", "company": self.company}).insert()
-		flow.add_order_lines(dossier.name, [line.name])
+		api.add_order_lines(dossier.name, [line.name])
 		dossier.reload()
 		self.assertEqual(flt(dossier.articles[0].rate, 4), 2.25)
 		self.assertEqual(flt(dossier.articles[0].valeur_mad), 2430)
@@ -257,9 +257,9 @@ class TestDossierValidation(DossierTestCase):
 class TestOrderLines(DossierTestCase):
 	def test_an_open_line_is_listed_with_its_order_data(self):
 		order = self.order(qty=100)
-		lines = [l for l in flow.get_open_order_lines(self.company) if l["purchase_order"] == order.name]
-		self.assertEqual(len(lines), 1)
-		line = lines[0]
+		open_lines = [l for l in api.get_open_order_lines(self.company) if l["purchase_order"] == order.name]
+		self.assertEqual(len(open_lines), 1)
+		line = open_lines[0]
 		self.assertEqual(
 			(
 				line["supplier"],
@@ -273,20 +273,20 @@ class TestOrderLines(DossierTestCase):
 
 	def test_the_supplier_filter(self):
 		a, b = self.order(), self.order("_Test DI Supplier B", "USD", 9.9)
-		names = {l["purchase_order"] for l in flow.get_open_order_lines(self.company, self.supplier_b)}
+		names = {l["purchase_order"] for l in api.get_open_order_lines(self.company, self.supplier_b)}
 		self.assertEqual(names & {a.name, b.name}, {b.name})
 
 	def test_a_line_taken_by_a_dossier_is_no_longer_listed(self):
 		order = self.order()
 		dossier = self.dossier()
-		flow.add_order_lines(dossier.name, [order.items[0].name])
-		listed = {l["purchase_order"] for l in flow.get_open_order_lines(self.company)}
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		listed = {l["purchase_order"] for l in api.get_open_order_lines(self.company)}
 		self.assertNotIn(order.name, listed)
 
 	def test_adding_a_line_links_the_order_to_the_dossier(self):
 		order = self.order()
 		dossier = self.dossier()
-		flow.add_order_lines(dossier.name, [order.items[0].name])
+		api.add_order_lines(dossier.name, [order.items[0].name])
 		self.assertEqual(
 			frappe.db.get_value("Purchase Order", order.name, "dossier_importation"), dossier.name
 		)
@@ -298,14 +298,14 @@ class TestOrderLines(DossierTestCase):
 	def test_a_lowered_line_leaves_the_rest_for_another_dossier(self):
 		order = self.order(qty=100)
 		first = self.dossier()
-		flow.add_order_lines(first.name, [order.items[0].name])
+		api.add_order_lines(first.name, [order.items[0].name])
 		first.reload()
 		first.articles[0].qty = 60  # only 60 shipped
 		first.save()
-		available = flow.available_qty([order.items[0].name])
+		available = lines.available_qty([order.items[0].name])
 		self.assertEqual(flt(available[order.items[0].name]), 40)
 		second = self.dossier()
-		flow.add_order_lines(second.name, [order.items[0].name])
+		api.add_order_lines(second.name, [order.items[0].name])
 		second.reload()
 		self.assertEqual(flt(second.articles[0].qty), 40)
 
@@ -313,11 +313,11 @@ class TestOrderLines(DossierTestCase):
 		order = self.order(qty=100)
 		line = order.items[0].name
 		dossier = self.dossier()
-		flow.add_order_lines(dossier.name, [line])
+		api.add_order_lines(dossier.name, [line])
 		dossier.reload()
 		dossier.articles[0].qty = 60
 		dossier.save()
-		flow.add_order_lines(dossier.name, [line])
+		api.add_order_lines(dossier.name, [line])
 		dossier.reload()
 		self.assertEqual(len(dossier.articles), 1)
 		self.assertEqual(flt(dossier.articles[0].qty), 100)
@@ -326,12 +326,13 @@ class TestOrderLines(DossierTestCase):
 		order = self.order()
 		line = order.items[0].name
 		dossier = self.dossier()
-		flow.add_order_lines(dossier.name, [line, line])
+		api.add_order_lines(dossier.name, [line, line])
 		dossier.reload()
 		self.assertEqual(len(dossier.articles), 1)
 		self.assertEqual(flt(dossier.articles[0].qty), 100)
 
-	def test_non_stock_items_are_not_listed(self):
+	def service_order(self):
+		"""An order for a service item (not a stock item)."""
 		item_group, uom = frappe.db.get_value("Item", self.item_code, ["item_group", "stock_uom"])
 		if not frappe.db.exists("Item", "_Test DI Service"):
 			frappe.get_doc(
@@ -343,19 +344,80 @@ class TestOrderLines(DossierTestCase):
 					"is_stock_item": 0,
 				}
 			).insert(ignore_permissions=True)
-		service = make_order(
+		return make_order(
 			self.supplier_a, "EUR", 10.8, 10, 2.5, "_Test DI Service", self.warehouse, self.company
 		)
+
+	def asset_order(self):
+		"""An order for equipment the company keeps (a fixed asset item, not a stock item)."""
+		item_group, uom = frappe.db.get_value("Item", self.item_code, ["item_group", "stock_uom"])
+		if not frappe.db.exists("Item", "_Test DI Equipment"):
+			frappe.get_doc(
+				{
+					"doctype": "Item",
+					"item_code": "_Test DI Equipment",
+					"item_group": item_group,
+					"stock_uom": uom,
+					"is_stock_item": 1,
+				}
+			).insert(ignore_permissions=True)
+		order = make_order(
+			self.supplier_a, "EUR", 10.8, 2, 400, "_Test DI Equipment", self.warehouse, self.company
+		)
+		# ERPNext asks an asset category for a fixed asset item; the flag is what the Dossier reads
+		frappe.db.set_value("Item", "_Test DI Equipment", {"is_stock_item": 0, "is_fixed_asset": 1})
+		self.addCleanup(frappe.clear_document_cache, "Item", "_Test DI Equipment")
+		frappe.clear_document_cache("Item", "_Test DI Equipment")
+		return order
+
+	def test_non_stock_items_are_not_listed(self):
+		service = self.service_order()
 		stock = self.order()
-		names = {l["purchase_order"] for l in flow.get_open_order_lines(self.company)}
+		names = {l["purchase_order"] for l in api.get_open_order_lines(self.company)}
 		self.assertIn(stock.name, names)
 		self.assertNotIn(service.name, names)
+
+	def test_fixed_asset_items_are_not_listed(self):
+		equipment = self.asset_order()
+		stock = self.order()
+		names = {l["purchase_order"] for l in api.get_open_order_lines(self.company)}
+		self.assertIn(stock.name, names)
+		self.assertNotIn(equipment.name, names)
+
+	def test_a_service_or_fixed_asset_line_cannot_be_added(self):
+		dossier = self.dossier()
+		for order in (self.service_order(), self.asset_order()):
+			with self.subTest(item=order.items[0].item_code):
+				with self.assertRaisesRegex(frappe.ValidationError, "Seuls les articles stockés"):
+					api.add_order_lines(dossier.name, [order.items[0].name])
+		dossier.reload()
+		self.assertEqual(len(dossier.articles), 0)
+
+	def test_a_hand_added_service_row_is_refused(self):
+		order = self.service_order()
+		line = order.items[0]
+		dossier = self.dossier()
+		dossier.append(
+			"articles",
+			{
+				"purchase_order": order.name,
+				"purchase_order_item": line.name,
+				"item_code": line.item_code,
+				"qty": line.qty,
+				"rate": line.rate,
+				"currency": order.currency,
+				"exchange_rate": order.conversion_rate,
+				"conversion_factor": 1,
+			},
+		)
+		with self.assertRaisesRegex(frappe.ValidationError, "Seuls les articles stockés"):
+			dossier.save()
 
 	def test_drop_ship_lines_and_subcontracted_orders_are_not_listed(self):
 		drop_ship, subcontracted, normal = self.order(), self.order(), self.order()
 		frappe.db.set_value("Purchase Order Item", drop_ship.items[0].name, "delivered_by_supplier", 1)
 		frappe.db.set_value("Purchase Order", subcontracted.name, "is_subcontracted", 1)
-		names = {l["purchase_order"] for l in flow.get_open_order_lines(self.company)}
+		names = {l["purchase_order"] for l in api.get_open_order_lines(self.company)}
 		self.assertIn(normal.name, names)
 		self.assertNotIn(drop_ship.name, names)
 		self.assertNotIn(subcontracted.name, names)
@@ -379,7 +441,7 @@ class TestOrderLines(DossierTestCase):
 		admin = frappe.session.user
 		frappe.set_user(email)
 		try:
-			names = {l["purchase_order"] for l in flow.get_open_order_lines(self.company)}
+			names = {l["purchase_order"] for l in api.get_open_order_lines(self.company)}
 		finally:
 			frappe.set_user(admin)
 		self.assertIn(a.name, names)
@@ -388,7 +450,7 @@ class TestOrderLines(DossierTestCase):
 	def test_a_line_cannot_be_over_allocated(self):
 		order = self.order(qty=100)
 		dossier = self.dossier()
-		flow.add_order_lines(dossier.name, [order.items[0].name])
+		api.add_order_lines(dossier.name, [order.items[0].name])
 		dossier.reload()
 		dossier.articles[0].qty = 150
 		with self.assertRaisesRegex(frappe.ValidationError, "dépasse") as ctx:
@@ -410,7 +472,7 @@ class TestOrderLines(DossierTestCase):
 		).insert(ignore_permissions=True)
 		dossier = frappe.get_doc({"doctype": "Dossier Importation", "company": other.name}).insert()
 		with self.assertRaisesRegex(frappe.ValidationError, "n'est plus disponible"):
-			flow.add_order_lines(dossier.name, [order.items[0].name])
+			api.add_order_lines(dossier.name, [order.items[0].name])
 
 
 class TestOrderLineGuards(DossierTestCase):
@@ -508,13 +570,13 @@ class TestReceivedOutsideDossiers(DossierTestCase):
 		return receipt
 
 	def listed(self, order):
-		return [l for l in flow.get_open_order_lines(self.company) if l["purchase_order"] == order.name]
+		return [l for l in api.get_open_order_lines(self.company) if l["purchase_order"] == order.name]
 
 	def test_a_plain_receipt_reduces_what_is_available(self):
 		order = self.order(qty=100)
 		line = order.items[0].name
 		self.receive(order, 30)
-		self.assertEqual(flt(flow.available_qty([line])[line]), 70)
+		self.assertEqual(flt(lines.available_qty([line])[line]), 70)
 		listed = self.listed(order)
 		self.assertEqual(len(listed), 1)
 		self.assertEqual(flt(listed[0]["qty"]), 70)
@@ -536,19 +598,19 @@ class TestReceivedOutsideDossiers(DossierTestCase):
 		line = order.items[0].name
 		self.receive(order, 30)
 		dossier = self.dossier()
-		flow.add_order_lines(dossier.name, [line])
+		api.add_order_lines(dossier.name, [line])
 		dossier.reload()
 		self.assertEqual(flt(dossier.articles[0].qty), 70)
-		self.assertEqual(flt(flow.available_qty([line])[line]), 0)
+		self.assertEqual(flt(lines.available_qty([line])[line]), 0)
 		dossier.articles[0].qty = 50
 		dossier.save()
-		self.assertEqual(flt(flow.available_qty([line])[line]), 20)
+		self.assertEqual(flt(lines.available_qty([line])[line]), 20)
 
 
 class TestReceipts(DossierTestCase):
 	def loaded(self, *orders):
 		dossier = self.dossier()
-		flow.add_order_lines(dossier.name, [o.items[0].name for o in orders])
+		api.add_order_lines(dossier.name, [o.items[0].name for o in orders])
 		dossier.reload()
 		return dossier
 
@@ -556,7 +618,7 @@ class TestReceipts(DossierTestCase):
 		a1, a2 = self.order(), self.order(qty=40, rate=10.9)
 		b = self.order("_Test DI Supplier B", "USD", 9.9)
 		dossier = self.loaded(a1, a2, b)
-		names = flow.create_receipts(dossier.name)
+		names = api.create_receipts(dossier.name)
 		self.assertEqual(len(names), 3)
 		by_order = {}
 		for name in names:
@@ -576,36 +638,36 @@ class TestReceipts(DossierTestCase):
 		first = self.order(qty=100, rate=10.8, additional_discount_percentage=5)
 		second = self.order(qty=40, rate=10.9)
 		dossier = self.loaded(first, second)
-		receipts = {
+		by_order = {
 			r.items[0].purchase_order: r
-			for r in (frappe.get_doc("Purchase Receipt", n) for n in flow.create_receipts(dossier.name))
+			for r in (frappe.get_doc("Purchase Receipt", n) for n in api.create_receipts(dossier.name))
 		}
-		self.assertEqual(flt(receipts[first.name].items[0].base_net_amount, 2), 2565.00)
-		self.assertEqual(flt(receipts[second.name].items[0].base_net_amount, 2), 1090.00)
+		self.assertEqual(flt(by_order[first.name].items[0].base_net_amount, 2), 2565.00)
+		self.assertEqual(flt(by_order[second.name].items[0].base_net_amount, 2), 1090.00)
 
 	def test_the_receipt_takes_the_quantity_of_the_dossier_line(self):
 		order = self.order(qty=100)
 		dossier = self.loaded(order)
 		dossier.articles[0].qty = 60
 		dossier.save()
-		receipt = frappe.get_doc("Purchase Receipt", flow.create_receipts(dossier.name)[0])
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
 		self.assertEqual(flt(receipt.items[0].qty), 60)
 
 	def test_a_second_draft_receipt_is_refused(self):
 		dossier = self.loaded(self.order())
-		flow.create_receipts(dossier.name)
+		api.create_receipts(dossier.name)
 		with self.assertRaisesRegex(frappe.ValidationError, "brouillon"):
-			flow.create_receipts(dossier.name)
+			api.create_receipts(dossier.name)
 
 	def test_nothing_to_receive_is_refused(self):
 		dossier = self.dossier()
 		with self.assertRaisesRegex(frappe.ValidationError, "Rien à réceptionner"):
-			flow.create_receipts(dossier.name)
+			api.create_receipts(dossier.name)
 
 	def test_submitting_the_receipt_updates_the_dossier(self):
 		order = self.order(qty=100, rate=10.8)
 		dossier = self.loaded(order)
-		receipt = frappe.get_doc("Purchase Receipt", flow.create_receipts(dossier.name)[0])
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
 		receipt.conversion_rate = 11.0  # the receipt's own rate replaces the order's
 		receipt.submit()
 		dossier.reload()
@@ -614,30 +676,30 @@ class TestReceipts(DossierTestCase):
 		self.assertEqual(row.purchase_receipt, receipt.name)
 		self.assertEqual(flt(row.exchange_rate), 11.0)
 		self.assertEqual(flt(row.valeur_mad), 2750)
-		self.assertEqual(dossier.status, flow.STATUS_RECEIVED)
+		self.assertEqual(dossier.status, rules.STATUS_RECEIVED)
 
 	def test_a_partial_receipt_keeps_the_dossier_open(self):
 		order = self.order(qty=100)
 		dossier = self.loaded(order)
-		receipt = frappe.get_doc("Purchase Receipt", flow.create_receipts(dossier.name)[0])
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
 		receipt.items[0].qty = 70
 		receipt.items[0].received_qty = 70
 		receipt.save()
 		receipt.submit()
 		dossier.reload()
 		self.assertEqual(flt(dossier.articles[0].received_qty), 70)
-		self.assertNotEqual(dossier.status, flow.STATUS_RECEIVED)
-		second = frappe.get_doc("Purchase Receipt", flow.create_receipts(dossier.name)[0])
+		self.assertNotEqual(dossier.status, rules.STATUS_RECEIVED)
+		second = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
 		self.assertEqual(flt(second.items[0].qty), 30)
 		second.submit()
 		dossier.reload()
 		self.assertEqual(flt(dossier.articles[0].received_qty), 100)
-		self.assertEqual(dossier.status, flow.STATUS_RECEIVED)
+		self.assertEqual(dossier.status, rules.STATUS_RECEIVED)
 
 	def test_cancelling_the_receipt_reopens_the_dossier(self):
 		order = self.order(qty=100, rate=10.8)
 		dossier = self.loaded(order)
-		receipt = frappe.get_doc("Purchase Receipt", flow.create_receipts(dossier.name)[0])
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
 		receipt.conversion_rate = 11.0
 		receipt.submit()
 		receipt.cancel()
@@ -646,10 +708,10 @@ class TestReceipts(DossierTestCase):
 		self.assertEqual(flt(row.received_qty), 0)
 		self.assertEqual(flt(row.exchange_rate), 10.8)  # back to the order's rate
 		self.assertFalse(row.purchase_receipt)
-		self.assertNotEqual(dossier.status, flow.STATUS_RECEIVED)
+		self.assertNotEqual(dossier.status, rules.STATUS_RECEIVED)
 
 	def submitted_receipt(self, dossier, qty=None):
-		receipt = frappe.get_doc("Purchase Receipt", flow.create_receipts(dossier.name)[0])
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
 		if qty is not None:
 			receipt.items[0].qty = qty
 			receipt.items[0].received_qty = qty
@@ -690,12 +752,12 @@ class TestReceipts(DossierTestCase):
 		dossier.save()
 		other = self.loaded(order)  # takes the remaining 40 of the same order line
 		self.assertEqual(flt(other.articles[0].qty), 40)
-		flow.create_receipts(dossier.name)  # a draft
-		flow.refresh_from_receipts(dossier.name)
+		api.create_receipts(dossier.name)  # a draft
+		receipts.refresh_from_receipts(dossier.name)
 		dossier.reload()
 		self.assertEqual(flt(dossier.articles[0].received_qty), 0)
 		self.submitted_receipt(other)
-		flow.refresh_from_receipts(dossier.name)
+		receipts.refresh_from_receipts(dossier.name)
 		dossier.reload()
 		self.assertEqual(flt(dossier.articles[0].received_qty), 0)
 		self.assertFalse(dossier.articles[0].purchase_receipt)
@@ -718,7 +780,7 @@ class TestReceipts(DossierTestCase):
 		receipt.submit()
 		dossier.reload()
 		self.assertEqual(flt(dossier.articles[0].received_qty), 100)
-		self.assertEqual(dossier.status, flow.STATUS_RECEIVED)
+		self.assertEqual(dossier.status, rules.STATUS_RECEIVED)
 		dossier.save()
 
 	def test_a_plain_receipt_for_an_untouched_order_stays_free(self):
@@ -765,3 +827,93 @@ class TestReceipts(DossierTestCase):
 		self.assertFalse(self.purchase_return(receipt).dossier_importation)
 
 	# Cancelling after the order is Closed is not tested here: ERPNext refuses it before our hook runs.
+
+
+class TestReceptionRows(DossierTestCase):
+	def receive(self, dossier, qty, rate):
+		"""Create the draft receipt for what is left on the Dossier, set its qty and rate, submit it."""
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
+		receipt.items[0].qty = qty
+		receipt.items[0].received_qty = qty
+		receipt.conversion_rate = rate
+		receipt.save()
+		receipt.submit()
+		return receipt
+
+	def loaded(self, order):
+		dossier = self.dossier()
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		dossier.reload()
+		return dossier
+
+	def test_a_submitted_receipt_adds_one_row_per_receipt_item(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		receipt = self.receive(dossier, 100, 11.0)
+		dossier.reload()
+		self.assertEqual(len(dossier.receptions), 1)
+		row = dossier.receptions[0]
+		self.assertEqual(row.purchase_receipt, receipt.name)
+		self.assertEqual(row.purchase_receipt_item, receipt.items[0].name)
+		self.assertEqual(flt(row.qty), 100)
+		self.assertEqual(flt(row.base_net_amount), 2750)  # 100 x 2.5 x 11.0
+
+	def test_lots_at_different_rates_keep_each_lot_value(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		self.receive(dossier, 60, 11.0)
+		self.receive(dossier, 40, 11.2)
+		dossier.reload()
+		self.assertEqual([flt(r.base_net_amount) for r in dossier.receptions], [1650, 1120])
+		# The line is worth what ERPNext booked (1650 + 1120), not 100 x 2.5 x 11.2.
+		self.assertEqual(flt(dossier.articles[0].valeur_mad), 2770)
+
+	def test_packing_figures_follow_the_received_share(self):
+		# Orders and receipts copy the item's weight UOM, and the test site has no "Kg" UOM.
+		if not frappe.db.exists("UOM", "Kg"):
+			frappe.get_doc({"doctype": "UOM", "uom_name": "Kg"}).insert()
+		frappe.db.set_value(
+			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
+		)
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		self.receive(dossier, 60, 11.0)
+		self.receive(dossier, 40, 11.0)
+		dossier.reload()
+		self.assertEqual([flt(r.poids_kg) for r in dossier.receptions], [120, 80])
+		self.assertEqual([flt(r.volume_m3, 6) for r in dossier.receptions], [0.6, 0.4])
+
+	def test_the_unreceived_part_is_valued_at_the_order_price(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		self.receive(dossier, 60, 11.0)
+		self.receive(dossier, 20, 11.2)
+		dossier.reload()
+		# 60 at 11.0 (1650) + 20 at 11.2 (560) + 20 still to come at 2.5 x the line's rate (11.2).
+		self.assertEqual(flt(dossier.articles[0].valeur_mad), 1650 + 560 + 20 * 2.5 * 11.2)
+
+	def test_a_later_edit_of_the_line_packing_reaches_the_reception_rows(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		self.receive(dossier, 60, 11.0)
+		dossier.reload()
+		dossier.articles[0].poids_kg = 200
+		dossier.articles[0].source_colisage = "Liste de colisage"
+		dossier.save()
+		dossier.reload()
+		self.assertEqual(flt(dossier.articles[0].poids_kg), 200)
+		self.assertEqual(flt(dossier.receptions[0].poids_kg), 120)
+
+	def test_reception_rows_add_up_to_the_line_weight_exactly(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		dossier.articles[0].poids_kg = 100
+		dossier.articles[0].source_colisage = "Liste de colisage"
+		dossier.save()
+		for qty in (33.333, 33.333, 33.334):
+			self.receive(dossier, qty, 11.0)
+			dossier.reload()
+		self.assertEqual(len(dossier.receptions), 3)
+		self.assertEqual(flt(sum(flt(r.poids_kg, 3) for r in dossier.receptions), 3), 100.0)
+
+	def test_cancelling_a_receipt_removes_its_rows(self):
+		dossier = self.loaded(self.order(qty=100, price=2.5, rate=10.8))
+		receipt = self.receive(dossier, 100, 11.0)
+		receipt.cancel()
+		dossier.reload()
+		self.assertEqual(len(dossier.receptions), 0)
+		self.assertEqual(flt(dossier.articles[0].valeur_mad), 2700)  # back to the order's rate
