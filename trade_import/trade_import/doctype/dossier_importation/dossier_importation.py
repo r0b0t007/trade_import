@@ -1,6 +1,6 @@
 from frappe.model.document import Document
 
-from trade_import.dossier import costs, lines
+from trade_import.dossier import costs, lines, pricing
 
 
 class DossierImportation(Document):
@@ -15,4 +15,5 @@ class DossierImportation(Document):
 		lines.prepare_lines(self)
 		lines.set_totals(self)
 		costs.prepare_costs(self)
+		pricing.prepare_costing(self)
 		self.status = lines.status_of(self)

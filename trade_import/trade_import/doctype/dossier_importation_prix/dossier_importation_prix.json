@@ -1,0 +1,31 @@
+{
+ "actions": [],
+ "creation": "2026-11-28 21:00:00",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": ["item_code", "item_name", "stock_uom", "stock_qty", "valeur_marchandises", "frais", "cout_unitaire", "source_cout", "date_reception"],
+ "fields": [
+  {"fieldname": "item_code", "fieldtype": "Link", "in_list_view": 1, "label": "Article", "options": "Item", "read_only": 1},
+  {"fieldname": "item_name", "fieldtype": "Data", "label": "Désignation", "read_only": 1},
+  {"fieldname": "stock_uom", "fieldtype": "Link", "in_list_view": 1, "label": "Unité de stock", "options": "UOM", "read_only": 1},
+  {"fieldname": "stock_qty", "fieldtype": "Float", "in_list_view": 1, "label": "Quantité", "read_only": 1},
+  {"fieldname": "valeur_marchandises", "fieldtype": "Currency", "label": "Valeur des marchandises", "options": "Company:company:default_currency", "read_only": 1},
+  {"fieldname": "frais", "fieldtype": "Currency", "label": "Frais", "options": "Company:company:default_currency", "read_only": 1},
+  {"fieldname": "cout_unitaire", "fieldtype": "Currency", "in_list_view": 1, "label": "Coût de revient unitaire", "options": "Company:company:default_currency", "read_only": 1},
+  {"fieldname": "source_cout", "fieldtype": "Select", "in_list_view": 1, "label": "Source", "options": "\nEstimé\nRéel", "read_only": 1},
+  {"fieldname": "date_reception", "fieldtype": "Date", "label": "Dernière réception", "read_only": 1}
+ ],
+ "index_web_pages_for_search": 1,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-11-28 21:00:00",
+ "modified_by": "Administrator",
+ "module": "Trade Import",
+ "name": "Dossier Importation Prix",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}
