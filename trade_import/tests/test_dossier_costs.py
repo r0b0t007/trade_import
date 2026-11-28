@@ -671,7 +671,7 @@ class TestCreditNotes(CostTestCase):
 		credit = make_return_doc("Purchase Invoice", invoice.name)
 		credit.bill_no = "_TEST-DI-RET"
 		credit.items[0].expense_account = other_account
-		with self.assertRaisesRegex(frappe.ValidationError, "garder le compte"):
+		with self.assertRaisesRegex(frappe.ValidationError, "garder le type de frais"):
 			credit.insert()
 		credit.items[0].expense_account = freight_account
 		credit.insert()  # the returned line's own account is accepted
@@ -684,8 +684,49 @@ class TestCreditNotes(CostTestCase):
 		credit = make_return_doc("Purchase Invoice", invoice.name)
 		credit.bill_no = "_TEST-DI-RET"
 		credit.items[0].type_frais_importation = "Assurance"  # the invoice has no such line
-		with self.assertRaisesRegex(frappe.ValidationError, "garder le compte"):
+		with self.assertRaisesRegex(frappe.ValidationError, "garder le type de frais"):
 			credit.insert()
+
+	def test_a_credit_note_cannot_clear_the_cost_type_of_its_line(self):
+		from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		credit = make_return_doc("Purchase Invoice", invoice.name)
+		credit.bill_no = "_TEST-DI-RET"
+		credit.items[0].type_frais_importation = None
+		with self.assertRaisesRegex(frappe.ValidationError, "garder le type de frais"):
+			credit.insert()
+
+	def test_a_credit_note_line_without_a_source_cost_line_cannot_carry_a_type(self):
+		from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		credit = make_return_doc("Purchase Invoice", invoice.name)
+		credit.bill_no = "_TEST-DI-RET"
+		credit.items[0].purchase_invoice_item = None
+		with self.assertRaisesRegex(frappe.ValidationError, "ligne de frais de la facture"):
+			credit.insert()
+
+	def test_two_lines_of_one_cost_type_are_returned_on_their_own_account(self):
+		from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+		dossier = self.weighted_dossier()
+		account_a = self.make_account("_Test DI Freight A")
+		account_b = self.make_account("_Test DI Freight B")
+		invoice = self.cost_invoice(
+			dossier, ("Fret international", 200, account_a), ("Fret international", 200, account_b)
+		)
+		credit = make_return_doc("Purchase Invoice", invoice.name)
+		credit.bill_no = "_TEST-DI-RET"
+		credit.items = [credit.items[0]]  # the line on account A, same cost type and item as the other
+		credit.items[0].qty = -0.5
+		credit.items[0].expense_account = account_b  # the other line's account
+		with self.assertRaisesRegex(frappe.ValidationError, "garder le type de frais"):
+			credit.insert()
+		credit.items[0].expense_account = account_a
+		credit.insert()  # its own line's account is accepted
 
 	def test_a_negative_voucher_over_several_accounts_is_refused(self):
 		dossier = self.weighted_dossier()
@@ -828,7 +869,9 @@ class TestVoucherGuards(CostTestCase):
 		for account_type in ("Depreciation", "Round Off", "Stock Adjustment"):
 			with self.subTest(account_type=account_type):
 				account = self.make_account(f"_Test DI {account_type}", account_type=account_type)
-				with self.assertRaisesRegex(frappe.ValidationError, "compte de charges"):
+				with self.assertRaisesRegex(
+					frappe.ValidationError, "ne convient pas à un frais d'importation"
+				):
 					self.cost_invoice(dossier, ("Fret international", 400, account))
 
 	def test_a_closed_dossier_accepts_no_new_voucher(self):
@@ -1140,8 +1183,9 @@ class TestVoucherLedger(CostTestCase):
 		)
 		voucher.submit()
 		dossier.reload()
-		# ERPNext books each (item, account) share rounded on its own (stock_controller.
-		# get_item_account_wise_lcv_entries): -100 over 169.51 / 30.49 of 200 drifts by one cent
+		# ERPNext books the summed (item, account) entries, each rounded on its own
+		# (stock_controller.get_item_account_wise_lcv_entries): account A gets -84.755 and -15.245,
+		# which can drift by a cent. The 0.01 bound holds because each receipt has one item.
 		freight, customs = self.balance(freight_account), self.balance(customs_account)
 		self.assertAlmostEqual(freight, 0, delta=0.01)
 		self.assertAlmostEqual(customs, 0, delta=0.01)
@@ -1149,7 +1193,7 @@ class TestVoucherLedger(CostTestCase):
 		round_off = frappe.get_all(
 			"GL Entry",
 			filters={
-				"account": self.account("Round Off"),
+				"account": frappe.get_cached_value("Company", self.company, "round_off_account"),
 				"voucher_no": ("in", receipts),
 				"is_cancelled": 0,
 			},

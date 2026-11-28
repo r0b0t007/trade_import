@@ -154,7 +154,8 @@ def refresh_costs(dossier: str, ignore_invoice: str | None = None) -> None:
 
 def invoice_validate(doc, method=None) -> None:
 	"""A cost line needs an open Dossier of the same company; a stock invoice cannot carry one."""
-	if not any(row.get("type_frais_importation") for row in doc.get("items") or []):
+	returned_lines = _returned_cost_lines(doc)
+	if not returned_lines and not any(row.get("type_frais_importation") for row in doc.get("items") or []):
 		return
 	returned_dossier = None
 	if doc.get("is_return") and doc.get("return_against"):
@@ -179,9 +180,7 @@ def invoice_validate(doc, method=None) -> None:
 			_("Une facture qui met à jour le stock ne peut pas porter de ligne de frais d'importation."),
 			title=_("Facture de stock"),
 		)
-	dossier = frappe.db.get_value(
-		"Dossier Importation", doc.dossier_importation, ["company", "status"], as_dict=True
-	)
+	dossier = frappe.db.get_value("Dossier Importation", doc.dossier_importation, ["company"], as_dict=True)
 	if dossier is None:
 		frappe.throw(
 			_("Le dossier d'importation {0} n'existe pas.").format(frappe.bold(doc.dossier_importation)),
@@ -194,42 +193,58 @@ def invoice_validate(doc, method=None) -> None:
 			),
 			title=_("Société différente"),
 		)
-	if dossier.status == rules.STATUS_CLOSED:
-		frappe.throw(
-			_("Le dossier {0} est clôturé.").format(frappe.bold(doc.dossier_importation)),
-			title=_("Dossier clôturé"),
-		)
+	_check_dossier_open(doc.dossier_importation)
 	for row in doc.get("items") or []:
 		if row.get("type_frais_importation"):
 			_check_cost_line(row)
-	if doc.get("is_return") and doc.get("return_against"):
-		_check_returned_accounts(doc)
+	if returned_lines is not None:
+		_check_returned_lines(doc, returned_lines)
 
 
-def _check_returned_accounts(doc) -> None:
-	"""A credit note's cost line keeps the expense account of the line it returns.
-
-	The voucher books each cost on its own account. A credit note on another account would leave
-	both accounts misstated once an item's landed cost nets to zero.
-	"""
-	returned = frappe.get_all(
+def _returned_cost_lines(doc) -> dict | None:
+	"""The cost lines of the invoice a credit note returns, by line name; None if `doc` is no return."""
+	if not (doc.get("is_return") and doc.get("return_against")):
+		return None
+	lines = frappe.get_all(
 		"Purchase Invoice Item",
 		filters={"parent": doc.return_against, "type_frais_importation": ("is", "set")},
-		fields=["type_frais_importation", "item_code", "expense_account"],
+		fields=["name", "idx", "type_frais_importation", "expense_account"],
 	)
+	return {line.name: line for line in lines}
+
+
+def _check_returned_lines(doc, returned_lines: dict) -> None:
+	"""Each return row keeps the cost type and the expense account of the line it returns.
+
+	The voucher books each cost on its own account, by cost type. A credit note on another type or
+	account, or one that clears the type, would leave the stock and the expense accounts misstated.
+	Rows are matched to their source line by `purchase_invoice_item`.
+	"""
 	for row in doc.get("items") or []:
-		if not row.get("type_frais_importation"):
+		source = returned_lines.get(row.get("purchase_invoice_item"))
+		if source is None:
+			if row.get("type_frais_importation"):
+				frappe.throw(
+					_(
+						"Ligne {0} : un avoir ne peut porter un type de frais que sur une ligne de frais de la facture qu'il retourne."
+					).format(row.idx),
+					title=_("Ligne de frais inconnue"),
+				)
 			continue
-		candidates = [line for line in returned if line.type_frais_importation == row.type_frais_importation]
-		if len(candidates) > 1:
-			candidates = [line for line in candidates if line.item_code == row.item_code] or candidates
-		accounts = {line.expense_account for line in candidates}
-		if row.get("expense_account") not in accounts:
+		if (
+			row.get("type_frais_importation") != source.type_frais_importation
+			or row.get("expense_account") != source.expense_account
+		):
 			frappe.throw(
 				_(
-					"Ligne {0} : l'avoir doit garder le compte de charges de la ligne de frais qu'il retourne ({1})."
-				).format(row.idx, frappe.bold(", ".join(sorted(a for a in accounts if a)) or "-")),
-				title=_("Compte de l'avoir"),
+					"Ligne {0} : l'avoir doit garder le type de frais ({1}) et le compte de charges ({2}) de la ligne {3} qu'il retourne."
+				).format(
+					row.idx,
+					frappe.bold(source.type_frais_importation),
+					frappe.bold(source.expense_account),
+					source.idx,
+				),
+				title=_("Ligne de l'avoir"),
 			)
 
 
@@ -483,14 +498,14 @@ def _check_postable(items: dict[str, float], charges: list[tuple], precision: in
 				),
 				title=_("Bon négatif impossible"),
 			)
-		if any(amount > 0 for amount in items.values()):
+		if any(flt(amount, precision) > 0 for amount in items.values()):
 			frappe.throw(
 				_(
 					"Le bon serait négatif mais un article recevrait une part positive, que le stock refuse : comptabilisez ces frais et ces avoirs à la main."
 				),
 				title=_("Part positive impossible"),
 			)
-	elif any(amount < 0 for amount in items.values()):
+	elif any(flt(amount, precision) < 0 for amount in items.values()):
 		frappe.throw(
 			_(
 				"Un avoir de frais donnerait une part négative à un article alors que le bon est positif : comptabilisez-le à la main."
@@ -596,6 +611,7 @@ def voucher_validate(doc, method=None) -> None:
 	"""A voucher made by a Dossier is the plan of that Dossier, nothing else, at save and at submit."""
 	if not doc.get("dossier_importation") or doc.docstatus > 1:
 		return
+	_check_dossier_open(doc.dossier_importation)
 	dossier = frappe.get_doc("Dossier Importation", doc.dossier_importation)
 	plan = _voucher_plan(dossier)
 	precision = frappe.get_precision("Landed Cost Item", "applicable_charges")
