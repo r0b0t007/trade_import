@@ -17,18 +17,32 @@ from trade_import.dossier.rules import (
 	METHOD_WEIGHT,
 )
 
+
+def _(message: str) -> str:
+	"""Marks a message for translation extraction; costs.py translates it when it shows the error."""
+	return message
+
+
 _BASIS = {
-	METHOD_VALUE: ("valeur", "valeur"),
-	METHOD_QTY: ("quantite", "quantité"),
-	METHOD_WEIGHT: ("poids", "poids"),
-	METHOD_VOLUME: ("volume", "volume"),
+	METHOD_VALUE: ("valeur", _("valeur")),
+	METHOD_QTY: ("quantite", _("quantité")),
+	METHOD_WEIGHT: ("poids", _("poids")),
+	METHOD_VOLUME: ("volume", _("volume")),
 }
 _PERCENT_TOLERANCE = Decimal("0.0001")
 _PRECISION = 120  # digits of working precision: far more than any amount times any basis
 
 
 class SplitError(Exception):
-	"""The cost cannot be split with this method and these figures (the message is in French)."""
+	"""The cost cannot be split with this method and these figures.
+
+	`message` is the French source text with {0}-style placeholders and `values` fill them, so the
+	caller can translate the message before formatting it. str(error) is the French text.
+	"""
+
+	def __init__(self, message: str, *values):
+		super().__init__(message.format(*values))
+		self.message, self.values = message, values
 
 
 def split_amount(
@@ -39,9 +53,9 @@ def split_amount(
 	repartition: dict[str, float] | None = None,
 ) -> dict[str, float]:
 	if not rows:
-		raise SplitError("Aucune ligne reçue : il n'y a rien sur quoi répartir ce frais.")
+		raise SplitError(_("Aucune ligne reçue : il n'y a rien sur quoi répartir ce frais."))
 	if method not in _BASIS and method not in (METHOD_PERCENT, METHOD_MANUAL):
-		raise SplitError(f"Méthode de répartition inconnue : {method}.")
+		raise SplitError(_("Méthode de répartition inconnue : {0}."), method)
 	with localcontext() as ctx:
 		ctx.prec = _PRECISION
 		quantum = Decimal(1).scaleb(-precision)
@@ -58,10 +72,10 @@ def _number(value, required=False) -> Decimal:
 	if value is None and not required:
 		return Decimal(0)
 	if isinstance(value, bool) or not isinstance(value, int | float | Decimal):
-		raise SplitError(f"Valeur non numérique : {value!r}.")
+		raise SplitError(_("Valeur non numérique : {0}."), repr(value))
 	number = Decimal(str(value))
 	if not number.is_finite():
-		raise SplitError(f"Valeur non numérique : {value!r}.")
+		raise SplitError(_("Valeur non numérique : {0}."), repr(value))
 	return number
 
 
@@ -73,10 +87,10 @@ def _by_basis(rows, amount, method, quantum):
 	field, label = _BASIS[method]
 	bases = {row["key"]: _number(row.get(field)) for row in rows}
 	if any(basis < 0 for basis in bases.values()):
-		raise SplitError(f"Base de répartition négative ({label}).")
+		raise SplitError(_("Base de répartition négative ({0})."), label)
 	if not sum(bases.values()):
 		raise SplitError(
-			f"La somme du {label} de toutes les lignes reçues est nulle : répartition impossible."
+			_("La somme du {0} de toutes les lignes reçues est nulle : répartition impossible."), label
 		)
 	return _largest_remainder(bases, amount, quantum)
 
@@ -84,21 +98,21 @@ def _by_basis(rows, amount, method, quantum):
 def _by_repartition(rows, amount, method, quantum, repartition):
 	keys = [row["key"] for row in rows]
 	if not repartition or set(keys) - set(repartition):
-		raise SplitError("Répartition incomplète : chaque ligne reçue doit avoir sa part.")
+		raise SplitError(_("Répartition incomplète : chaque ligne reçue doit avoir sa part."))
 	if set(repartition) - set(keys):
-		raise SplitError("Répartition avec une ligne inconnue : mettez-la à jour.")
+		raise SplitError(_("Répartition avec une ligne inconnue : mettez-la à jour."))
 	values = {key: _number(repartition[key]) for key in keys}
 	if method == METHOD_PERCENT:
 		if any(value < 0 for value in values.values()):
-			raise SplitError("Un pourcentage ne peut pas être négatif.")
+			raise SplitError(_("Un pourcentage ne peut pas être négatif."))
 		if abs(sum(values.values()) - 100) > _PERCENT_TOLERANCE:
-			raise SplitError("Les pourcentages doivent faire 100 au total.")
+			raise SplitError(_("Les pourcentages doivent faire 100 au total."))
 		return _largest_remainder(values, amount, quantum)
 	values = {key: _round(value, quantum) for key, value in values.items()}
 	if any(value * amount < 0 for value in values.values()) or (not amount and any(values.values())):
-		raise SplitError("Un montant saisi doit être du même signe que le frais.")
+		raise SplitError(_("Un montant saisi doit être du même signe que le frais."))
 	if sum(values.values()) != amount:
-		raise SplitError("La somme des montants saisis ne correspond pas au frais à répartir.")
+		raise SplitError(_("La somme des montants saisis ne correspond pas au frais à répartir."))
 	return values
 
 

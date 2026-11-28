@@ -474,10 +474,10 @@ def _split_by_type(doc, by_type: dict[str, float], rows: list[dict], precision: 
 		try:
 			shares = split.split_amount(rows, amount, cost_line.methode, precision, repartition)
 		except split.SplitError as error:
+			# The engine has no frappe: its message is translated here, then filled.
+			reason = _(error.message).format(*(_(str(value)) for value in error.values))
 			frappe.throw(
-				_("Répartition impossible pour le frais {0} : {1}").format(
-					frappe.bold(type_frais), str(error)
-				),
+				_("Répartition impossible pour le frais {0} : {1}").format(frappe.bold(type_frais), reason),
 				title=_("Répartition impossible"),
 			)
 		for key, share in shares.items():
