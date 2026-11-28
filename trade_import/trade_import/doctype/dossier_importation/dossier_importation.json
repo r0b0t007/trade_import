@@ -72,7 +72,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-28 18:00:00",
+ "modified": "2026-11-28 20:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Dossier Importation",
@@ -80,7 +80,9 @@
  "permissions": [
   {"create": 1, "delete": 1, "email": 1, "print": 1, "read": 1, "report": 1, "role": "System Manager", "share": 1, "write": 1},
   {"create": 1, "email": 1, "print": 1, "read": 1, "report": 1, "role": "Purchase Manager", "share": 1, "write": 1},
-  {"read": 1, "report": 1, "role": "Purchase User"}
+  {"read": 1, "report": 1, "role": "Purchase User"},
+  {"create": 1, "email": 1, "print": 1, "read": 1, "report": 1, "role": "Responsable Import", "share": 1, "write": 1},
+  {"read": 1, "report": 1, "role": "Accounts User"}
  ],
  "sort_field": "modified",
  "sort_order": "DESC",

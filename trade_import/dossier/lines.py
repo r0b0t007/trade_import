@@ -19,7 +19,7 @@ from trade_import.dossier.rules import (
 
 
 # Figures an item line copies from its purchase order (and the receipts); a user save never sets them.
-ORDER_FIELDS = ("item_code", "currency", "rate", "exchange_rate", "conversion_factor")
+ORDER_FIELDS = ("item_code", "uom", "currency", "rate", "exchange_rate", "conversion_factor")
 
 
 def keep_server_state(doc) -> None:
@@ -28,9 +28,8 @@ def keep_server_state(doc) -> None:
 	A closed Dossier takes no user save. The reception rows (rows, order, values), the received
 	quantity and last receipt of each item line, and `couts_finalises` are the saved ones; a saved
 	item line also keeps the figures it copied from its order (`ORDER_FIELDS`), so a REST save
-	cannot shift the line values or the cost ratio; the
-	status is then recomputed from them, so a user save never reaches "Clôturé" (only
-	`close_dossier` closes) and never leaves it. A received item line cannot be removed: its
+	cannot shift the line values or the cost ratio. The status is then recomputed from them, so a
+	user save never reaches "Clôturé" (only `close_dossier` closes) and never leaves it. A received item line cannot be removed: its
 	reception rows would stay. Receipts, invoices, vouchers, cash entries and `close_dossier` save
 	with `from_linked_document` and do not come here.
 	"""

@@ -8,6 +8,7 @@ frappe.ui.form.on("Dossier Importation", {
 			// The server refuses any user save of a closed Dossier: show it read-only.
 			// set_read_only() drops write from frm.perm only; the next refresh fetches the real rights.
 			frm.set_read_only();
+			frm.set_intro(__("Ce dossier est clôturé : il n'est plus modifiable."), "blue");
 			frm.disable_save();
 			return;
 		}
@@ -264,7 +265,18 @@ function finalise_costs(frm) {
 			args: { dossier: frm.doc.name },
 			freeze: true,
 			callback: ({ message }) => {
-				frappe.set_route("Form", "Landed Cost Voucher", message);
+				if (frappe.model.can_read("Landed Cost Voucher")) {
+					frappe.set_route("Form", "Landed Cost Voucher", message);
+					return;
+				}
+				// An import manager prepares the voucher; a stock manager checks and submits it.
+				frappe.msgprint(
+					__(
+						"Bon de coût d'achat {0} créé en brouillon : un responsable du stock le vérifie et le valide.",
+						[frappe.utils.escape_html(message)]
+					)
+				);
+				frm.reload_doc();
 			},
 		});
 	});

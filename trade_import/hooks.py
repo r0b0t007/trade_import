@@ -58,6 +58,7 @@ fixtures = [
 			]
 		],
 	},
+	{"dt": "Role", "filters": [["name", "in", ["Responsable Import"]]]},
 ]
 
 # Each item in the list will be shown as an app in the apps page

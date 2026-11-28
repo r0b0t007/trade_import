@@ -456,6 +456,8 @@ class TestServerOwnedState(CostTestCase):
 		# what a REST client could send: other figures than the order's
 		row.item_code = "_Test DI Freight"
 		row.currency, row.rate, row.exchange_rate, row.conversion_factor = "USD", 1, 20, 3
+		order_uom = row.uom
+		row.uom = "Kg"
 		dossier.save()
 		dossier.reload()
 		row = dossier.articles[0]
@@ -463,6 +465,7 @@ class TestServerOwnedState(CostTestCase):
 			(row.item_code, row.currency, flt(row.rate), flt(row.exchange_rate), flt(row.conversion_factor)),
 			(self.item_code, "EUR", 2.5, 10.8, 1),
 		)
+		self.assertEqual(row.uom, order_uom)
 		self.assertEqual(
 			(flt(row.stock_qty), flt(row.valeur_mad), flt(dossier.total_valeur_mad)), (100, 2700, 2700)
 		)

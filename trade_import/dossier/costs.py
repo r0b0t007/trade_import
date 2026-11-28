@@ -7,7 +7,7 @@ from frappe import _
 from frappe.query_builder.custom import ConstantColumn
 from frappe.utils import flt
 
-from trade_import.dossier import rules, split
+from trade_import.dossier import access, rules, split
 
 
 def keep_cost_amounts(doc) -> None:
@@ -663,9 +663,13 @@ def create_voucher(dossier: str) -> str:
 
 	The Dossier row is locked for the transaction (as in `voucher_validate`): two vouchers made or
 	submitted at the same moment cannot both take the same cost.
+
+	The user needs write on the Dossier and `access.require_finalise`; the draft is written by the
+	server, and submitting it needs the user's own Landed Cost Voucher rights.
 	"""
 	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
 	doc.check_permission("write")
+	access.require_finalise()
 	_check_dossier_open(doc.name)
 	if frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 0}):
 		frappe.throw(_("Un brouillon de bon de coût d'achat existe déjà pour ce dossier."))
@@ -729,7 +733,8 @@ def create_voucher(dossier: str) -> str:
 		)
 	for invoice, amount in plan.invoices.items():
 		voucher.append("vendor_invoices", {"vendor_invoice": invoice, "amount": amount})
-	voucher.insert()
+	# access.require_finalise() is the gate: ERPNext gives Landed Cost Voucher to Stock Manager only
+	voucher.insert(ignore_permissions=True)
 	return voucher.name
 
 

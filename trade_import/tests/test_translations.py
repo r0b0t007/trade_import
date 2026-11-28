@@ -1,5 +1,7 @@
 """French names for what the app shows by its English name: module, DocTypes and reports."""
 
+import json
+
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.translate import get_translation_dict_from_file
@@ -15,6 +17,8 @@ class TestFrenchTranslations(IntegrationTestCase):
 		names = ["Trade Import"]
 		names += frappe.get_all("DocType", filters={"module": "Trade Import"}, pluck="name")
 		names += frappe.get_all("Report", filters={"module": "Trade Import"}, pluck="name")
+		with open(frappe.get_app_path("trade_import", "fixtures", "role.json"), encoding="utf-8") as file:
+			names += [role["name"] for role in json.load(file)]
 		missing = [name for name in names if not self.translations.get(name)]
 		self.assertEqual(missing, [], "Ajoutez ces noms à translations/fr.csv")
 
