@@ -107,13 +107,14 @@ The steps are: Brouillon → Commandé → En transit → En dédouanement → R
 
 - The status is computed on save from the dates and the linked documents.
 - Except for "Clôturé", the status is always computed, so nothing is moved by hand. A closed Dossier keeps its status.
+- The server owns what it computes. A user save (form or REST API) takes the status, "Coûts finalisés", the Reception rows, the received figures of the Article rows, and the actual and posted amounts of the cost lines from the saved Dossier. Only the receipts, invoices, vouchers, cash entries and "Clôturer le dossier" change them. A closed Dossier refuses any user save. A cost line with an actual or posted amount, and a received Article row, cannot be removed.
 - Cancelling a linked Landed Cost Voucher, or submitting a late cost invoice, sends the status back to "Réceptionné".
 
 ## Flows
 
 ### 1. Récupérer les commandes
 
-- A dialog lists the open purchase order lines: submitted orders the user may read, not fully received, not already in another Dossier for the same quantity. Drop-ship lines, subcontracted orders and non-stock items are not listed.
+- A dialog lists the open purchase order lines: submitted orders the user may read, not fully received, not already in another Dossier for the same quantity. Drop-ship lines, subcontracted orders, non-stock items and fixed assets are not listed: only stock items enter a Dossier (owner decision 2026-11-28), and adding another line is refused in French. Services and equipment for the company's own use are bought outside the Dossier.
 - A line can be in one Dossier row only; adding it again raises that row's quantity. A row's quantity must be above zero and not below what is received.
 - It filters by supplier and company.
 - The chosen lines become Article rows, and the order and order lines get the Dossier link (the latest Dossier that took the line; the Article rows are the record).
@@ -128,7 +129,8 @@ The steps are: Brouillon → Commandé → En transit → En dédouanement → R
 ### 3. Cost invoices
 
 - Each cost (forwarder, customs, transport, bank) is a normal Purchase Invoice with the Dossier set.
-- Each invoice line names its cost type, with ERPNext's "Expenses Included In Valuation" account by default.
+- Each invoice line names its cost type and keeps the expense account the user gives it (an Expense account; see "Built in PR 2"). A cash cost defaults to the first "Expenses Included In Valuation" account. On a submitted cost invoice, the expense account of a cost line cannot change.
+- The cost lines of an invoice that is not a credit note must add up to more than zero.
 - On submit or cancel of such an invoice, a doc_event recomputes each cost line's actual amount: the sum, in MAD, of the submitted invoice lines with that cost type. A cost type with no cost line on the Dossier is added as a new line, using the type's default method.
 - The supplier's goods invoice can carry the Dossier link for reference. Its lines have no cost type, so it does not count as a cost.
 
@@ -166,13 +168,13 @@ A late invoice gets its own voucher: a later run takes only the invoices not yet
 
 A pure Python module, `trade_import/dossier/split.py`, with no database access:
 
-- **Input:** the Article rows (key, value in MAD, stock qty, weight, volume), the cost amount, the method, and the manual or percentage values.
+- **Input:** the Reception rows of stock items (key = purchase receipt item, value in MAD, stock qty, weight, volume), the cost amount, the method, and the manual or percentage values.
 - **Output:** the amount per row key.
 - **Methods:**
   - value, quantity, weight and volume are proportional to that field;
-  - percentage uses the given percentages, which must add up to 100 (tolerance 0.01);
+  - percentage uses the given percentages, which must add up to 100 (tolerance 0.0001);
   - manual uses the given amounts, which must add up to the cost.
-- **Rounding:** each share is rounded to the currency precision, and the remainder goes to the row with the largest basis. The shares then add up exactly to the cost.
+- **Rounding:** the cost is rounded half-up to the currency precision, then split by the largest-remainder method: each row gets its share rounded down to the cent, and the cents left go to the rows with the largest remainders (ties to the larger basis, then the first row). The shares then add up exactly to the cost.
 - **Errors (raised, with a French message for the form):**
   - the basis total is zero (for example a weight split with every weight empty);
   - percentages or manual amounts don't add up;
@@ -232,7 +234,7 @@ All with fictional data, on a test company with the Standard chart and perpetual
 **Split engine (unit tests):**
 - each method;
 - exact totals after rounding;
-- the remainder going to the largest row;
+- the leftover cents going to the largest remainders;
 - the error cases.
 
 **Weight and volume fallback:** from the item card, and the "source" flag.
@@ -260,13 +262,13 @@ All with fictional data, on a test company with the Standard chart and perpetual
 
 - **Cost lines:** only on Expense accounts, not Depreciation, Round Off or Stock Adjustment. Tax accounts are refused with the import-TVA message. One cost line per cost type.
 - **Credit notes of a forwarder:** netted in the next voucher and listed in `avoirs_frais`. They cannot be cancelled while a submitted voucher covers them, and keep the account and the Dossier of the invoice they return.
-- **Vouchers:** one draft at a time. Checked against the plan at save and at submit. Cancelled newest first. Not created or cancelled on a closed Dossier. A negative total needs one charge account.
+- **Vouchers:** one draft at a time. Checked against the plan at save and at submit, with every charge row in company currency, and the Dossier row locked so two vouchers cannot cover the same cost. Cancelled newest first. Not created or cancelled on a closed Dossier. A negative total needs one charge account. A cancelled voucher can be amended: the copy keeps its Dossier and lists.
 - **Cash costs:** a Journal Entry of type "Cash Entry" with a cost type allowed in cash ("Autorisé en espèces", shipped for Magasinage / frais de port, Transport local and Autre), a description and an uploaded receipt. One expense debit line and a credit to a Cash or Bank account, in the company currency, no future date. It cannot be reversed, and can be cancelled only after its voucher. Listed in `entrees_especes`. The user needs their own Journal Entry rights.
 - **Split engine:** Decimal arithmetic, half-up rounding, largest remainder. Manual and percentage splits are keyed by purchase receipt item, over stock rows only.
 - **French:** source strings are French. `translations/fr.csv` gives French names to the module, the DocTypes and the report; a test fails when a new one has none. The split engine's messages are translatable.
 - **Open follow-ups:**
   - deleting a cash receipt File is not blocked;
-  - a receipt File is not tied to one cost;
+  - a receipt File is not tied to one cost (Frappe attaches it to the entry on save, or gives the entry its own copy);
   - fixtures reset a tenant's `autorise_especes` and `methode_par_defaut` on migrate;
   - accountant questions are parked.
 

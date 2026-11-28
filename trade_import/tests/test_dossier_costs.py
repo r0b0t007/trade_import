@@ -1500,8 +1500,98 @@ class TestVoucherLedger(CostTestCase):
 		dossier = self.received_dossier()
 		cash_account = frappe.get_cached_value("Company", self.company, "default_cash_account")
 		cash_before = self.balance(cash_account)
+		cash_expense = self.make_account("_Test DI Cash Expense")
 		self.cost_invoice(dossier, ("Fret international", 400, self.cost_account))
 		costs.create_cash_cost(
+			dossier.name,
+			"Transport local",
+			150,
+			"Manutention au port, bon n° 12",
+			self.receipt(),
+			expense_account=cash_expense,
+		)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(
+			sorted((t.expense_account, flt(t.amount)) for t in voucher.taxes),
+			sorted([(self.cost_account, 400), (cash_expense, 150)]),
+		)
+		voucher.submit()
+		dossier.reload()
+		# each account is debited by its own document and credited by the voucher for the same amount
+		self.assertEqual(self.balance(self.cost_account), 0)
+		self.assertEqual(self.balance(cash_expense), 0)
+		self.assertEqual(self.balance(cash_account) - cash_before, -150)
+		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + 550)
+		self.assertEqual(self.stock_value(dossier), self.GOODS + 550)
+		self.assert_item_values(dossier, {2700: (550, 3250)})
+		self.assertEqual(sum(flt(r.montant_comptabilise) for r in dossier.frais), 550)
+
+	def test_a_cost_invoice_in_euros_is_charged_in_dirhams(self):
+		"""A forwarder billing 40 EUR at 10.85: the voucher charges 434 MAD and clears the expense account."""
+		self.set_perpetual(True)
+		frappe.db.set_value(
+			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
+		)
+		dossier = self.received_dossier()
+		forwarder = make_supplier("_Test DI Forwarder EUR", "EUR")
+		# ERPNext wants a payable account in the invoice currency
+		payable_group = frappe.db.get_value(
+			"Account", {"company": self.company, "root_type": "Liability", "is_group": 1}, "name"
+		)
+		payable = frappe.get_doc(
+			{
+				"doctype": "Account",
+				"account_name": "_Test DI Creditors EUR",
+				"parent_account": payable_group,
+				"company": self.company,
+				"account_type": "Payable",
+				"account_currency": "EUR",
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.clear_document_cache, "Account", payable.name)
+		invoice = self.cost_invoice(
+			dossier,
+			("Fret international", 40, self.cost_account),
+			supplier=forwarder,
+			currency="EUR",
+			conversion_rate=10.85,
+			credit_to=payable.name,
+		)
+		self.assertEqual(flt(invoice.base_net_total), 434)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(
+			[(t.expense_account, flt(t.amount), flt(t.base_amount)) for t in voucher.taxes],
+			[(self.cost_account, 434, 434)],
+		)
+		self.assertEqual(
+			[(v.vendor_invoice, flt(v.amount)) for v in voucher.vendor_invoices], [(invoice.name, 434)]
+		)
+		voucher.submit()
+		dossier.reload()
+		self.assertEqual(self.balance(self.cost_account), 0)
+		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + 434)
+		self.assertEqual(self.stock_value(dossier), self.GOODS + 434)
+		self.assert_item_values(dossier, {2700: (434, 3134)})
+		self.assertEqual(flt(dossier.frais[0].montant_comptabilise), 434)
+
+	def test_a_claimed_cost_invoice_cannot_be_cancelled(self):
+		self.set_perpetual(True)
+		_dossier, invoice, voucher = self.scenario()
+		invoice.reload()
+		with self.assertRaises(frappe.LinkExistsError) as ctx:
+			invoice.cancel()
+		self.assertIn(voucher.name, str(ctx.exception))
+
+	def test_a_cancelled_voucher_amended_and_submitted_again_posts_the_same(self):
+		self.set_perpetual(True)
+		frappe.db.set_value(
+			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
+		)
+		dossier = self.received_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400, self.cost_account))
+		frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name)).submit()
+		credit = self.credit_note(invoice, 0.25)  # -100 freight
+		cash = costs.create_cash_cost(
 			dossier.name,
 			"Transport local",
 			150,
@@ -1512,12 +1602,40 @@ class TestVoucherLedger(CostTestCase):
 		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
 		voucher.submit()
 		dossier.reload()
-		self.assertEqual(self.balance(self.cost_account), 0)  # 400 + 150 debited, 550 credited by the voucher
-		self.assertEqual(self.balance(cash_account) - cash_before, -150)
-		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + 550)
-		self.assertEqual(self.stock_value(dossier), self.GOODS + 550)
-		self.assert_item_values(dossier, {2700: (550, 3250)})
-		self.assertEqual(sum(flt(r.montant_comptabilise) for r in dossier.frais), 550)
+		expected = {2700: (450, 3150)}  # 400 - 100 + 150
+		self.assert_item_values(dossier, expected)
+		posted = (
+			self.balance(self.cost_account),
+			self.balance(self.account("Stock")),
+			self.stock_value(dossier),
+		)
+		self.assertEqual(posted, (0, self.GOODS + 450, self.GOODS + 450))
+		voucher.cancel()
+		dossier.reload()
+		self.assert_item_values(dossier, {2700: (400, 3100)})
+		# what the desk's Amend does: a copy of the cancelled voucher, no_copy fields included
+		amended = frappe.copy_doc(voucher)
+		amended.amended_from = voucher.name
+		amended.docstatus = 0
+		for row in amended.get_all_children():
+			row.docstatus = 0
+		amended.insert()
+		self.assertEqual(
+			(
+				amended.dossier_importation,
+				json.loads(amended.avoirs_frais),
+				json.loads(amended.entrees_especes),
+			),
+			(dossier.name, [credit.name], [cash]),
+		)
+		amended.submit()
+		dossier.reload()
+		self.assert_item_values(dossier, expected)
+		self.assertEqual(
+			(self.balance(self.cost_account), self.balance(self.account("Stock")), self.stock_value(dossier)),
+			posted,
+		)
+		self.assertEqual((dossier.couts_finalises, dossier.status), (1, "Coûts finalisés"))
 
 	def test_a_cash_cost_with_perpetual_inventory_off(self):
 		self.set_perpetual(False)

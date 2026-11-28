@@ -28,14 +28,16 @@ class TestSplitAmount(UnitTestCase):
 		self.assertEqual(round(sum(shares.values()), 2), 100.0)
 		self.assertEqual(sorted(shares.values()), [33.33, 33.33, 33.34])
 
-	def test_the_leftover_goes_to_the_row_with_the_largest_basis(self):
+	def test_the_leftover_cent_goes_to_the_largest_remainder_not_the_largest_basis(self):
 		rows = [
 			{"key": "small", "valeur": 1.0, "quantite": 1, "poids": 1, "volume": 1},
 			{"key": "big", "valeur": 2.0, "quantite": 1, "poids": 1, "volume": 1},
 		]
 		shares = split_amount(rows, 100.01, "Valeur", 2)
 		self.assertEqual(round(shares["small"] + shares["big"], 2), 100.01)
-		self.assertEqual(shares["small"], 33.34)  # round(33.3367, 2); the leftover (0.01) went to "big"
+		# exact shares 33.3367 and 66.6733: both floor to 33.33 and 66.67, and the leftover cent goes
+		# to "small", whose remainder (0.0067) beats that of "big" (0.0033) though its basis is smaller
+		self.assertEqual(shares["small"], 33.34)
 		self.assertEqual(shares["big"], 66.67)
 
 	def test_a_negative_amount_splits_with_the_same_proportions(self):
