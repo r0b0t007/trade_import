@@ -676,6 +676,17 @@ class TestCreditNotes(CostTestCase):
 		credit.items[0].expense_account = freight_account
 		credit.insert()  # the returned line's own account is accepted
 
+	def test_a_credit_note_cost_type_the_invoice_did_not_have_is_refused(self):
+		from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		credit = make_return_doc("Purchase Invoice", invoice.name)
+		credit.bill_no = "_TEST-DI-RET"
+		credit.items[0].type_frais_importation = "Assurance"  # the invoice has no such line
+		with self.assertRaisesRegex(frappe.ValidationError, "garder le compte"):
+			credit.insert()
+
 	def test_a_negative_voucher_over_several_accounts_is_refused(self):
 		dossier = self.weighted_dossier()
 		freight_account = self.make_account("_Test DI Freight Expense")
@@ -1112,6 +1123,43 @@ class TestVoucherLedger(CostTestCase):
 		self.assertEqual(self.balance(included), 0)
 		self.assertEqual(self.balance(self.account("Stock")), 2700 + 670)
 		self.assert_item_values(dossier, {2700: (670, 3370)})
+
+	def test_mixed_signs_over_two_accounts_and_two_items(self):
+		self.set_perpetual(True)
+		dossier = self.two_item_dossier()  # 2700 and 990, 100 kg each
+		freight_account = self.make_account("_Test DI Freight A")
+		customs_account = self.make_account("_Test DI Customs B")
+		invoice = self.cost_invoice(dossier, ("Fret international", 400, freight_account))
+		frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name)).submit()
+		self.credit_note(invoice, 0.25)  # freight -100 on account A: -50 on each item by weight
+		self.cost_invoice(dossier, ("Droits de douane", 300, customs_account))  # +300 by value
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(
+			sorted((t.expense_account, flt(t.amount)) for t in voucher.taxes),
+			sorted([(freight_account, -100), (customs_account, 300)]),
+		)
+		voucher.submit()
+		dossier.reload()
+		# ERPNext books each (item, account) share rounded on its own (stock_controller.
+		# get_item_account_wise_lcv_entries): -100 over 169.51 / 30.49 of 200 drifts by one cent
+		freight, customs = self.balance(freight_account), self.balance(customs_account)
+		self.assertAlmostEqual(freight, 0, delta=0.01)
+		self.assertAlmostEqual(customs, 0, delta=0.01)
+		receipts = list({row.purchase_receipt for row in dossier.receptions})
+		round_off = frappe.get_all(
+			"GL Entry",
+			filters={
+				"account": self.account("Round Off"),
+				"voucher_no": ("in", receipts),
+				"is_cancelled": 0,
+			},
+			fields=["debit", "credit"],
+		)
+		round_off_balance = sum(r.debit - r.credit for r in round_off)
+		self.assertEqual(flt(freight + customs + round_off_balance, 2), 0)
+		self.assertEqual(self.balance(self.account("Stock")), 3690 + 400 + 200)
+		# 2700 item: 200 - 50 + 219.51 (300 x 2700 / 3690); 990 item: 200 - 50 + 80.49
+		self.assert_item_values(dossier, {2700: (369.51, 3069.51), 990: (230.49, 1220.49)})
 
 	def credit_note_run(self, perpetual):
 		self.set_perpetual(perpetual)
