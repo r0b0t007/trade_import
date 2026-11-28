@@ -202,6 +202,35 @@ def invoice_validate(doc, method=None) -> None:
 	for row in doc.get("items") or []:
 		if row.get("type_frais_importation"):
 			_check_cost_line(row)
+	if doc.get("is_return") and doc.get("return_against"):
+		_check_returned_accounts(doc)
+
+
+def _check_returned_accounts(doc) -> None:
+	"""A credit note's cost line keeps the expense account of the line it returns.
+
+	The voucher books each cost on its own account. A credit note on another account would leave
+	both accounts misstated once an item's landed cost nets to zero.
+	"""
+	returned = frappe.get_all(
+		"Purchase Invoice Item",
+		filters={"parent": doc.return_against, "type_frais_importation": ("is", "set")},
+		fields=["type_frais_importation", "item_code", "expense_account"],
+	)
+	for row in doc.get("items") or []:
+		if not row.get("type_frais_importation"):
+			continue
+		candidates = [line for line in returned if line.type_frais_importation == row.type_frais_importation]
+		if len(candidates) > 1:
+			candidates = [line for line in candidates if line.item_code == row.item_code] or candidates
+		accounts = {line.expense_account for line in candidates}
+		if row.get("expense_account") not in accounts:
+			frappe.throw(
+				_(
+					"Ligne {0} : l'avoir doit garder le compte de charges de la ligne de frais qu'il retourne ({1})."
+				).format(row.idx, frappe.bold(", ".join(sorted(a for a in accounts if a)) or "-")),
+				title=_("Compte de l'avoir"),
+			)
 
 
 # Expense accounts that still do not suit a cost spread over the stock value.
@@ -454,6 +483,13 @@ def _check_postable(items: dict[str, float], charges: list[tuple], precision: in
 				),
 				title=_("Bon négatif impossible"),
 			)
+		if any(amount > 0 for amount in items.values()):
+			frappe.throw(
+				_(
+					"Le bon serait négatif mais un article recevrait une part positive, que le stock refuse : comptabilisez ces frais et ces avoirs à la main."
+				),
+				title=_("Part positive impossible"),
+			)
 	elif any(amount < 0 for amount in items.values()):
 		frappe.throw(
 			_(
@@ -479,10 +515,19 @@ def _check_postable(items: dict[str, float], charges: list[tuple], precision: in
 		)
 
 
+def _check_dossier_open(dossier: str) -> None:
+	"""A closed Dossier accepts no voucher change."""
+	if frappe.db.get_value("Dossier Importation", dossier, "status") == rules.STATUS_CLOSED:
+		frappe.throw(
+			_("Le dossier {0} est clôturé.").format(frappe.bold(dossier)), title=_("Dossier clôturé")
+		)
+
+
 def create_voucher(dossier: str) -> str:
 	"""A draft Landed Cost Voucher for the cost invoices not claimed yet, split on the received items."""
 	doc = frappe.get_doc("Dossier Importation", dossier)
 	doc.check_permission("write")
+	_check_dossier_open(doc.name)
 	if frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 0}):
 		frappe.throw(_("Un brouillon de bon de coût d'achat existe déjà pour ce dossier."))
 	if (
@@ -582,6 +627,7 @@ def voucher_before_cancel(doc, method=None) -> None:
 	"""Vouchers of a Dossier are cancelled newest first: each one values the stock on top of the last."""
 	if not doc.get("dossier_importation"):
 		return
+	_check_dossier_open(doc.dossier_importation)
 	later = frappe.db.get_value(
 		"Landed Cost Voucher",
 		{
