@@ -195,6 +195,39 @@ def available_qty(po_items: list[str], exclude_dossier: str | None = None) -> di
 	return result
 
 
+def check_stock_items(po_items: list[str]) -> None:
+	"""Only stock items enter a Dossier (owner decision 2026-11-28): services and fixed assets do not.
+
+	The item is read from the purchase order line itself. Equipment for the company's own use is
+	bought outside the Dossier, so its cost never lands in the stock value.
+	"""
+	if not po_items:
+		return
+	line = frappe.qb.DocType("Purchase Order Item")
+	item = frappe.qb.DocType("Item")
+	refused = sorted(
+		{
+			row.item_code
+			for row in (
+				frappe.qb.from_(line)
+				.join(item)
+				.on(line.item_code == item.name)
+				.select(line.item_code, item.is_stock_item, item.is_fixed_asset)
+				.where(line.name.isin(po_items))
+				.run(as_dict=True)
+			)
+			if not row.is_stock_item or row.is_fixed_asset
+		}
+	)
+	if refused:
+		frappe.throw(
+			_(
+				"Seuls les articles stockés entrent dans un dossier : {0} est un service ou une immobilisation, à acheter hors dossier."
+			).format(", ".join(frappe.bold(code) for code in refused)),
+			title=_("Article non stocké"),
+		)
+
+
 def check_lines(doc) -> None:
 	"""Every row has an order line of the company and a sound quantity; no order line is over-allocated.
 
@@ -280,6 +313,10 @@ def check_lines(doc) -> None:
 				_("Ligne {0} : la commande {1} n'est pas validée.").format(row.idx, frappe.bold(real_order))
 			)
 		wanted[row.purchase_order_item] = wanted.get(row.purchase_order_item, 0) + flt(row.qty)
+	# a line already in the Dossier stays even if its item card changed since (the voucher skips it)
+	before = None if doc.is_new() else doc.get_doc_before_save()
+	held = {row.purchase_order_item for row in before.articles} if before else set()
+	check_stock_items([po_item for po_item in wanted if po_item not in held])
 	left = available_qty(list(wanted), exclude_dossier=None if doc.is_new() else doc.name)
 	for po_item, qty in wanted.items():
 		if flt(qty, 6) > flt(left.get(po_item, 0), 6):

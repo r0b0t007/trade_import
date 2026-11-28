@@ -331,7 +331,8 @@ class TestOrderLines(DossierTestCase):
 		self.assertEqual(len(dossier.articles), 1)
 		self.assertEqual(flt(dossier.articles[0].qty), 100)
 
-	def test_non_stock_items_are_not_listed(self):
+	def service_order(self):
+		"""An order for a service item (not a stock item)."""
 		item_group, uom = frappe.db.get_value("Item", self.item_code, ["item_group", "stock_uom"])
 		if not frappe.db.exists("Item", "_Test DI Service"):
 			frappe.get_doc(
@@ -343,13 +344,74 @@ class TestOrderLines(DossierTestCase):
 					"is_stock_item": 0,
 				}
 			).insert(ignore_permissions=True)
-		service = make_order(
+		return make_order(
 			self.supplier_a, "EUR", 10.8, 10, 2.5, "_Test DI Service", self.warehouse, self.company
 		)
+
+	def asset_order(self):
+		"""An order for equipment the company keeps (a fixed asset item, not a stock item)."""
+		item_group, uom = frappe.db.get_value("Item", self.item_code, ["item_group", "stock_uom"])
+		if not frappe.db.exists("Item", "_Test DI Equipment"):
+			frappe.get_doc(
+				{
+					"doctype": "Item",
+					"item_code": "_Test DI Equipment",
+					"item_group": item_group,
+					"stock_uom": uom,
+					"is_stock_item": 1,
+				}
+			).insert(ignore_permissions=True)
+		order = make_order(
+			self.supplier_a, "EUR", 10.8, 2, 400, "_Test DI Equipment", self.warehouse, self.company
+		)
+		# ERPNext asks an asset category for a fixed asset item; the flag is what the Dossier reads
+		frappe.db.set_value("Item", "_Test DI Equipment", {"is_stock_item": 0, "is_fixed_asset": 1})
+		self.addCleanup(frappe.clear_document_cache, "Item", "_Test DI Equipment")
+		frappe.clear_document_cache("Item", "_Test DI Equipment")
+		return order
+
+	def test_non_stock_items_are_not_listed(self):
+		service = self.service_order()
 		stock = self.order()
 		names = {l["purchase_order"] for l in api.get_open_order_lines(self.company)}
 		self.assertIn(stock.name, names)
 		self.assertNotIn(service.name, names)
+
+	def test_fixed_asset_items_are_not_listed(self):
+		equipment = self.asset_order()
+		stock = self.order()
+		names = {l["purchase_order"] for l in api.get_open_order_lines(self.company)}
+		self.assertIn(stock.name, names)
+		self.assertNotIn(equipment.name, names)
+
+	def test_a_service_or_fixed_asset_line_cannot_be_added(self):
+		dossier = self.dossier()
+		for order in (self.service_order(), self.asset_order()):
+			with self.subTest(item=order.items[0].item_code):
+				with self.assertRaisesRegex(frappe.ValidationError, "Seuls les articles stockés"):
+					api.add_order_lines(dossier.name, [order.items[0].name])
+		dossier.reload()
+		self.assertEqual(len(dossier.articles), 0)
+
+	def test_a_hand_added_service_row_is_refused(self):
+		order = self.service_order()
+		line = order.items[0]
+		dossier = self.dossier()
+		dossier.append(
+			"articles",
+			{
+				"purchase_order": order.name,
+				"purchase_order_item": line.name,
+				"item_code": line.item_code,
+				"qty": line.qty,
+				"rate": line.rate,
+				"currency": order.currency,
+				"exchange_rate": order.conversion_rate,
+				"conversion_factor": 1,
+			},
+		)
+		with self.assertRaisesRegex(frappe.ValidationError, "Seuls les articles stockés"):
+			dossier.save()
 
 	def test_drop_ship_lines_and_subcontracted_orders_are_not_listed(self):
 		drop_ship, subcontracted, normal = self.order(), self.order(), self.order()

@@ -7,7 +7,7 @@ from frappe import _
 from frappe.utils import flt
 
 from trade_import.dossier import costs, rules
-from trade_import.dossier.lines import available_qty
+from trade_import.dossier.lines import available_qty, check_stock_items
 
 
 @frappe.whitelist()
@@ -51,7 +51,9 @@ def get_open_order_lines(company: str, supplier: str | None = None) -> list[dict
 			& (order.status.notin(["Closed", "On Hold", "Completed", "Delivered", "Cancelled"]))
 			& (order.is_subcontracted == 0)
 			& (line.delivered_by_supplier == 0)
-			& ((item.is_stock_item == 1) | (item.is_fixed_asset == 1))
+			# stock items only: services and equipment for own use are bought outside a Dossier
+			& (item.is_stock_item == 1)
+			& (item.is_fixed_asset == 0)
 			& (line.received_qty < line.qty)
 		)
 		.orderby(order.transaction_date)
@@ -77,6 +79,7 @@ def add_order_lines(dossier: str, po_items: list[str] | str) -> None:
 	if isinstance(po_items, str):
 		po_items = json.loads(po_items)
 	po_items = list(dict.fromkeys(po_items))
+	check_stock_items(po_items)
 	open_lines = {line.purchase_order_item: line for line in get_open_order_lines(doc.company)}
 	held = {row.purchase_order_item: row for row in doc.articles if row.purchase_order_item}
 	for name in po_items:

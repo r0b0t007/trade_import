@@ -990,6 +990,18 @@ class TestVoucherGuards(CostTestCase):
 		return dossier
 
 	def test_only_stock_items_take_costs(self):
+		"""Only stock items enter a Dossier (owner decision 2026-11-28): a service line is refused there."""
+		from trade_import.tests.test_dossier_importation import make_order
+
+		service = make_order(
+			self.supplier_a, "EUR", 10.8, 1, 50.0, "_Test DI Freight", self.warehouse, self.company
+		)
+		dossier = self.dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "Seuls les articles stockés"):
+			api.add_order_lines(dossier.name, [service.items[0].name])
+
+	def test_an_item_made_non_stock_after_its_receipt_takes_no_cost(self):
+		"""The voucher keeps its own stock-item guard for an item card changed after the receipt."""
 		dossier = self.received_with_a_second_item(second_is_stock=False)
 		self.cost_invoice(dossier, ("Fret international", 400), ("Assurance", 100))
 		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
