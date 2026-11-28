@@ -18,11 +18,17 @@ from trade_import.dossier.rules import (
 # ---------------------------------------------------------------------------------------------
 
 
+# Figures an item line copies from its purchase order (and the receipts); a user save never sets them.
+ORDER_FIELDS = ("item_code", "currency", "rate", "exchange_rate", "conversion_factor")
+
+
 def keep_server_state(doc) -> None:
 	"""On a user save, what the receipts and vouchers give comes from the saved Dossier, not the client.
 
 	A closed Dossier takes no user save. The reception rows (rows, order, values), the received
-	quantity and last receipt of each item line, and `couts_finalises` are the saved ones; the
+	quantity and last receipt of each item line, and `couts_finalises` are the saved ones; a saved
+	item line also keeps the figures it copied from its order (`ORDER_FIELDS`), so a REST save
+	cannot shift the line values or the cost ratio; the
 	status is then recomputed from them, so a user save never reaches "Clôturé" (only
 	`close_dossier` closes) and never leaves it. A received item line cannot be removed: its
 	reception rows would stay. Receipts, invoices, vouchers, cash entries and `close_dossier` save
@@ -49,6 +55,9 @@ def keep_server_state(doc) -> None:
 		saved = saved_lines.get(row.purchase_order_item)
 		row.received_qty = flt(saved.received_qty) if saved else 0
 		row.purchase_receipt = saved.purchase_receipt if saved else None
+		if saved:
+			for field in ORDER_FIELDS:
+				row.set(field, saved.get(field))
 	doc.set("receptions", [row.as_dict() for row in saved_receptions])
 	doc.couts_finalises = before.couts_finalises if before else 0
 	doc.status = before.status if before else None

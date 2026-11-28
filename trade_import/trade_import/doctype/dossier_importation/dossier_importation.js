@@ -2,8 +2,16 @@ const MANUAL_METHODS = ["Pourcentage", "Montant manuel"];
 
 frappe.ui.form.on("Dossier Importation", {
 	refresh(frm) {
-		if (frm.is_new() || !frm.perm[0].write || frm.doc.status === "Clôturé") return;
+		if (frm.is_new()) return;
 		const group = __("Actions");
+		if (frm.doc.status === "Clôturé") {
+			// The server refuses any user save of a closed Dossier: show it read-only.
+			// set_read_only() drops write from frm.perm only; the next refresh fetches the real rights.
+			frm.set_read_only();
+			frm.disable_save();
+			return;
+		}
+		if (!frm.perm[0].write) return;
 		// A late cash cost on a finalised Dossier reopens it, like a late invoice.
 		if (frm.doc.status !== "Coûts finalisés") {
 			frm.add_custom_button(

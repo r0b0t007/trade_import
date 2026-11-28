@@ -447,6 +447,35 @@ class TestServerOwnedState(CostTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "est clôturé"):
 			dossier.save()
 
+	def test_a_user_save_keeps_the_order_figures_of_a_line(self):
+		order = self.order()  # 100 x 2.5 EUR at 10.8
+		dossier = self.dossier()
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		dossier.reload()
+		row = dossier.articles[0]
+		# what a REST client could send: other figures than the order's
+		row.item_code = "_Test DI Freight"
+		row.currency, row.rate, row.exchange_rate, row.conversion_factor = "USD", 1, 20, 3
+		dossier.save()
+		dossier.reload()
+		row = dossier.articles[0]
+		self.assertEqual(
+			(row.item_code, row.currency, flt(row.rate), flt(row.exchange_rate), flt(row.conversion_factor)),
+			(self.item_code, "EUR", 2.5, 10.8, 1),
+		)
+		self.assertEqual(
+			(flt(row.stock_qty), flt(row.valeur_mad), flt(dossier.total_valeur_mad)), (100, 2700, 2700)
+		)
+
+	def test_a_user_save_keeps_the_rate_of_the_receipt(self):
+		dossier = self.received_dossier()  # received at the order's 10.8
+		dossier.articles[0].exchange_rate = 99
+		dossier.save()
+		dossier.reload()
+		self.assertEqual(
+			(flt(dossier.articles[0].exchange_rate), flt(dossier.articles[0].valeur_mad)), (10.8, 2700)
+		)
+
 	def test_a_user_save_cannot_change_the_reception_rows(self):
 		dossier = self.two_item_dossier()
 		other = self.received_dossier()
@@ -927,6 +956,63 @@ class TestVoucherGuards(CostTestCase):
 			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
 		)
 		return self.received_dossier()
+
+	def other_cost_center(self):
+		parent = frappe.db.get_value("Cost Center", {"company": self.company, "is_group": 1}, "name")
+		return (
+			frappe.get_doc(
+				{
+					"doctype": "Cost Center",
+					"cost_center_name": "_Test DI Centre",
+					"parent_cost_center": parent,
+					"company": self.company,
+					"is_group": 0,
+				}
+			)
+			.insert(ignore_permissions=True)
+			.name
+		)
+
+	def make_project(self):
+		return (
+			frappe.get_doc({"doctype": "Project", "project_name": "_Test DI Projet", "company": self.company})
+			.insert(ignore_permissions=True)
+			.name
+		)
+
+	def allow_invoice_repost(self):
+		"""ERPNext reposts an invoice whose cost centre or project changes after submit, if its type may be reposted."""
+		self.addCleanup(frappe.clear_document_cache, "Accounts Settings", "Accounts Settings")
+		settings = frappe.get_single("Accounts Settings")
+		if not any(
+			row.document_type == "Purchase Invoice" for row in settings.get("repost_allowed_types") or []
+		):
+			settings.append("repost_allowed_types", {"document_type": "Purchase Invoice"})
+			settings.save()
+
+	def test_the_cost_centre_of_a_submitted_cost_line_can_change(self):
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		cost_center = self.other_cost_center()
+		self.allow_invoice_repost()
+		invoice.reload()
+		invoice.items[0].cost_center = cost_center
+		invoice.save()
+		self.assertEqual(
+			frappe.db.get_value("Purchase Invoice Item", invoice.items[0].name, "cost_center"), cost_center
+		)
+
+	def test_the_project_of_a_submitted_cost_line_can_change(self):
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		project = self.make_project()
+		self.allow_invoice_repost()
+		invoice.reload()
+		invoice.items[0].project = project
+		invoice.save()
+		self.assertEqual(
+			frappe.db.get_value("Purchase Invoice Item", invoice.items[0].name, "project"), project
+		)
 
 	def test_deleting_the_invoice_row_of_a_draft_is_refused(self):
 		dossier = self.weighted_dossier()
@@ -2160,10 +2246,11 @@ class TestCashCosts(CostTestCase):
 		name = self.cash(dossier, justificatif=receipt)
 		self.assertEqual(self.attachments(receipt), [("Journal Entry", name, "justificatif")])
 
-	def test_a_hand_made_entry_gets_its_receipt_attached_on_submit(self):
+	def test_a_hand_made_entry_gets_its_receipt_attached_on_save(self):
 		dossier = self.weighted_dossier()
 		receipt = self.receipt("reçu d'une écriture faite à la main")
 		entry = self.hand_made_entry(dossier, justificatif=receipt).insert()
+		self.assertEqual(self.attachments(receipt), [("Journal Entry", entry.name, "justificatif")])
 		entry.submit()
 		self.assertEqual(self.attachments(receipt), [("Journal Entry", entry.name, "justificatif")])
 
