@@ -1,3 +1,5 @@
+const MANUAL_METHODS = ["Pourcentage", "Montant manuel"];
+
 frappe.ui.form.on("Dossier Importation", {
 	refresh(frm) {
 		if (frm.is_new() || !frm.perm[0].write || frm.doc.status === "Clôturé") return;
@@ -23,6 +25,25 @@ frappe.ui.form.on("Dossier Importation", {
 			() => save_first(frm, () => show_cash_dialog(frm)),
 			group
 		);
+		const lines = frm.doc.frais || [];
+		const articles = frm.doc.articles || [];
+		const received = articles.length && articles.every((row) => row.received_qty >= row.qty);
+		const has_unposted = lines.some((row) => to_post(row) !== 0);
+		// A late invoice or cash cost reopens the Dossier on the server; the button does not wait for that.
+		if (received && has_unposted) {
+			frm.add_custom_button(__("Finaliser les coûts"), () => finalise_costs(frm), group);
+		}
+		const needs_split = lines.some((row) => MANUAL_METHODS.includes(row.methode));
+		if (needs_split && (frm.doc.status !== "Coûts finalisés" || has_unposted)) {
+			frm.add_custom_button(
+				__("Définir la répartition"),
+				() => show_split_dialog(frm),
+				group
+			);
+		}
+		if (frm.doc.status === "Coûts finalisés") {
+			frm.add_custom_button(__("Clôturer le dossier"), () => close_dossier(frm), group);
+		}
 	},
 });
 
@@ -215,4 +236,192 @@ function create_receipts(frm) {
 			frm.reload_doc();
 		},
 	});
+}
+
+// What is still to post on a cost line: actual minus posted, rounded to the field precision.
+// A forwarder credit note makes it negative, and it still needs a voucher.
+function to_post(row) {
+	const df = frappe.meta.get_docfield(row.doctype, "montant_reel", row.parent);
+	const precision = frappe.meta.get_field_precision(df, row);
+	return flt(flt(row.montant_reel) - flt(row.montant_comptabilise), precision);
+}
+
+function finalise_costs(frm) {
+	save_first(frm, () => {
+		frappe.call({
+			method: "trade_import.dossier.api.finalise_costs",
+			args: { dossier: frm.doc.name },
+			freeze: true,
+			callback: ({ message }) => {
+				frappe.set_route("Form", "Landed Cost Voucher", message);
+			},
+		});
+	});
+}
+
+function close_dossier(frm) {
+	frappe.confirm(__("Clôturer ce dossier ? Cette étape ne se défait pas."), () => {
+		frappe.call({
+			method: "trade_import.dossier.api.close_dossier",
+			args: { dossier: frm.doc.name },
+			freeze: true,
+			callback: () => frm.reload_doc(),
+		});
+	});
+}
+
+function show_split_dialog(frm) {
+	save_first(frm, () => {
+		frappe.call({
+			method: "trade_import.dossier.api.get_split_rows",
+			args: { dossier: frm.doc.name },
+			callback: ({ message }) => open_split_dialog(frm, message || []),
+		});
+	});
+}
+
+function open_split_dialog(frm, rows) {
+	const lines = (frm.doc.frais || []).filter((row) => MANUAL_METHODS.includes(row.methode));
+	if (!rows.length) {
+		frappe.msgprint(__("Aucune ligne reçue : réceptionnez d'abord les marchandises."));
+		return;
+	}
+	const find_line = (type_frais) => lines.find((row) => row.type_frais === type_frais);
+	const saved_parts = (line) => {
+		try {
+			return line.repartition ? JSON.parse(line.repartition) : {};
+		} catch (e) {
+			return {};
+		}
+	};
+	const dialog = new frappe.ui.Dialog({
+		title: __("Définir la répartition"),
+		size: "large",
+		fields: [
+			{
+				fieldname: "frais",
+				fieldtype: "Select",
+				label: __("Frais"),
+				options: lines.map((row) => row.type_frais),
+				default: lines[0].type_frais,
+				reqd: 1,
+				onchange() {
+					const line = find_line(dialog.get_value("frais"));
+					if (!line) return;
+					// Parts saved for a row that is no longer received are dropped; a new row starts at 0.
+					const saved = saved_parts(line);
+					dialog.fields_dict.parts.df.data = rows.map((r) => ({
+						...r,
+						part: flt(saved[r.purchase_receipt_item]),
+					}));
+					dialog.fields_dict.parts.grid.refresh();
+					const manual = line.methode === "Montant manuel";
+					dialog.set_df_property("cible", "hidden", manual ? 0 : 1);
+					dialog.set_df_property(
+						"parts",
+						"label",
+						manual
+							? __("Parts par ligne reçue (montants)")
+							: __("Parts par ligne reçue (en %)")
+					);
+					dialog.set_value("cible", to_post(line));
+				},
+			},
+			{
+				fieldname: "cible",
+				fieldtype: "Currency",
+				label: __("Montant à répartir"),
+				read_only: 1,
+				hidden: 1,
+			},
+			{
+				fieldname: "parts",
+				fieldtype: "Table",
+				label: __("Parts par ligne reçue"),
+				cannot_add_rows: true,
+				cannot_delete_rows: true,
+				in_place_edit: true,
+				data: [],
+				fields: [
+					{
+						fieldname: "item_code",
+						fieldtype: "Link",
+						options: "Item",
+						label: __("Article"),
+						in_list_view: 1,
+						read_only: 1,
+					},
+					{
+						fieldname: "qty",
+						fieldtype: "Float",
+						label: __("Quantité"),
+						in_list_view: 1,
+						read_only: 1,
+					},
+					{
+						fieldname: "poids_kg",
+						fieldtype: "Float",
+						label: __("Poids (kg)"),
+						in_list_view: 1,
+						read_only: 1,
+					},
+					{
+						fieldname: "part",
+						fieldtype: "Float",
+						label: __("Part"),
+						in_list_view: 1,
+					},
+					{ fieldname: "purchase_receipt_item", fieldtype: "Data", hidden: 1 },
+				],
+			},
+		],
+		primary_action_label: __("Enregistrer"),
+		primary_action(values) {
+			const line = find_line(values.frais);
+			const parts = {};
+			let total = 0;
+			(dialog.fields_dict.parts.df.data || []).forEach((r) => {
+				parts[r.purchase_receipt_item] = flt(r.part);
+				total += flt(r.part);
+			});
+			if (line.methode === "Pourcentage") {
+				if (Object.values(parts).some((part) => part < 0)) {
+					frappe.msgprint(__("Un pourcentage ne peut pas être négatif."));
+					return;
+				}
+				if (Math.abs(total - 100) > 0.01) {
+					frappe.msgprint(
+						__("Les pourcentages doivent faire 100 au total (actuellement {0}).", [
+							flt(total, 4),
+						])
+					);
+					return;
+				}
+			} else {
+				const target = to_post(line);
+				const df = frappe.meta.get_docfield(line.doctype, "montant_reel", line.parent);
+				const precision = frappe.meta.get_field_precision(df, line);
+				if (Object.values(parts).some((part) => part * target < 0)) {
+					frappe.msgprint(
+						__("Chaque montant doit être du même signe que le montant à répartir.")
+					);
+					return;
+				}
+				if (flt(total, precision) !== target) {
+					frappe.msgprint(
+						__("Les montants doivent totaliser {0} (actuellement {1}).", [
+							format_currency(target),
+							format_currency(flt(total, precision)),
+						])
+					);
+					return;
+				}
+			}
+			frappe.model.set_value(line.doctype, line.name, "repartition", JSON.stringify(parts));
+			dialog.hide();
+			frm.save();
+		},
+	});
+	dialog.show();
+	dialog.fields_dict.frais.df.onchange();
 }

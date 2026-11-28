@@ -164,6 +164,24 @@ def finalise_costs(dossier: str) -> str:
 
 
 @frappe.whitelist()
+def get_split_rows(dossier: str) -> list[dict]:
+	"""The received stock rows a hand-made split must cover, as the voucher will split over them."""
+	doc = frappe.get_doc("Dossier Importation", dossier)
+	doc.check_permission("read")
+	precision = frappe.get_precision("Dossier Importation Reception", "base_net_amount")
+	return [
+		{
+			"purchase_receipt_item": row.purchase_receipt_item,
+			"item_code": row.item_code,
+			"qty": flt(row.stock_qty),
+			"poids_kg": flt(row.poids_kg),
+			"base_net_amount": flt(row.base_net_amount, precision),
+		}
+		for row in costs.stock_reception_lines(doc)
+	]
+
+
+@frappe.whitelist()
 def add_cash_cost(
 	dossier: str,
 	type_frais: str,

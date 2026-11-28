@@ -414,14 +414,19 @@ def _charge_type_row(doc, type_frais: str):
 	)
 
 
-def _stock_reception_rows(doc) -> list[dict]:
-	"""The received rows that take costs: stock items only, no fixed asset."""
+def stock_reception_lines(doc) -> list:
+	"""The received lines that take costs: stock items only, no fixed asset (one rule for all callers)."""
 	stock_items = {
 		code
 		for code in {row.item_code for row in doc.receptions}
 		if frappe.get_cached_value("Item", code, "is_stock_item")
 		and not frappe.get_cached_value("Item", code, "is_fixed_asset")
 	}
+	return [row for row in doc.receptions if row.item_code in stock_items]
+
+
+def _stock_reception_rows(doc) -> list[dict]:
+	"""The received rows that take costs: stock items only, no fixed asset."""
 	rows = [
 		{
 			"key": row.purchase_receipt_item,
@@ -430,8 +435,7 @@ def _stock_reception_rows(doc) -> list[dict]:
 			"poids": flt(row.poids_kg),
 			"volume": flt(row.volume_m3),
 		}
-		for row in doc.receptions
-		if row.item_code in stock_items
+		for row in stock_reception_lines(doc)
 	]
 	if not rows:
 		frappe.throw(_("Aucun article stocké reçu : rien à valoriser."))

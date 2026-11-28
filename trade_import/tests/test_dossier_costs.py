@@ -840,6 +840,42 @@ class TestVoucherGuards(CostTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "Aucun article stocké"):
 			costs.create_voucher(dossier.name)
 
+	def test_get_split_rows_lists_only_the_stock_rows(self):
+		dossier = self.received_with_a_second_item(second_is_stock=False)
+		rows = api.get_split_rows(dossier.name)
+		self.assertEqual(len(rows), 1)
+		self.assertEqual(
+			set(rows[0]),
+			{"purchase_receipt_item", "item_code", "qty", "poids_kg", "base_net_amount"},
+		)
+		stock_row = next(r for r in dossier.receptions if r.item_code == self.item_code)
+		self.assertEqual(rows[0]["item_code"], self.item_code)
+		self.assertEqual(rows[0]["purchase_receipt_item"], stock_row.purchase_receipt_item)
+		self.assertEqual(flt(rows[0]["qty"]), flt(stock_row.stock_qty))
+		self.assertEqual(flt(rows[0]["poids_kg"]), flt(stock_row.poids_kg))
+		self.assertEqual(flt(rows[0]["base_net_amount"]), flt(stock_row.base_net_amount))
+
+	def test_get_split_rows_is_empty_without_a_stock_row(self):
+		dossier = self.received_with_a_second_item(second_is_stock=False)
+		frappe.db.set_value("Item", self.item_code, "is_stock_item", 0)
+		frappe.clear_document_cache("Item", self.item_code)
+		self.assertEqual(api.get_split_rows(dossier.name), [])
+
+	def test_get_split_rows_needs_read_permission_on_the_dossier(self):
+		dossier = self.received_with_a_second_item(second_is_stock=True)
+		email = "_test_di_nobody@example.com"
+		if not frappe.db.exists("User", email):
+			frappe.get_doc(
+				{"doctype": "User", "email": email, "first_name": "Test DI Nobody", "send_welcome_email": 0}
+			).insert(ignore_permissions=True)
+		admin = frappe.session.user
+		frappe.set_user(email)
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				api.get_split_rows(dossier.name)
+		finally:
+			frappe.set_user(admin)
+
 	def test_a_submitted_cost_invoice_stays_on_its_dossier(self):
 		dossier = self.weighted_dossier()
 		other = self.dossier()
