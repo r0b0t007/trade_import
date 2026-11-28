@@ -10,6 +10,31 @@ from frappe.utils import flt
 from trade_import.dossier import rules, split
 
 
+def keep_cost_amounts(doc) -> None:
+	"""On a user save, the actual and posted amounts of the cost lines are the saved ones.
+
+	A user may add a cost line, change its method, estimate and split, and remove a line with no
+	actual or posted amount. A line with one keeps its place and its cost type. A new line starts
+	at zero: `refresh_costs` sets its amounts from the cost invoices and cash entries. The gap is
+	recomputed from these amounts in `prepare_costs`.
+	"""
+	before = None if doc.is_new() else doc.get_doc_before_save()
+	saved = {row.type_frais: row for row in before.frais} if before else {}
+	kept = {row.type_frais for row in doc.get("frais") or []}
+	for type_frais, row in saved.items():
+		if type_frais not in kept and (flt(row.montant_reel) or flt(row.montant_comptabilise)):
+			frappe.throw(
+				_(
+					"Le frais {0} a un montant réel ou comptabilisé : sa ligne ne peut pas être retirée ni changer de type."
+				).format(frappe.bold(type_frais)),
+				title=_("Ligne de frais verrouillée"),
+			)
+	for row in doc.get("frais") or []:
+		old = saved.get(row.type_frais)
+		row.montant_reel = flt(old.montant_reel) if old else 0
+		row.montant_comptabilise = flt(old.montant_comptabilise) if old else 0
+
+
 def prepare_costs(doc) -> None:
 	"""Defaults, checks, gaps and totals of the cost lines. Runs on every save."""
 	seen = set()
@@ -408,7 +433,7 @@ def _charge_type_row(doc, type_frais: str):
 			return row
 	frappe.throw(
 		_(
-			"Le dossier {0} n'a pas de ligne de frais pour le type {1} : rouvrez le dossier et enregistrez-le."
+			"Le dossier {0} n'a pas de ligne de frais pour le type {1} : ajoutez-la dans l'onglet Coûts, enregistrez, puis finalisez à nouveau."
 		).format(frappe.bold(doc.name), frappe.bold(type_frais)),
 		title=_("Ligne de frais manquante"),
 	)

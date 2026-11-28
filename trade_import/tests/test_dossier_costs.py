@@ -64,7 +64,9 @@ class TestCostLines(DossierTestCase):
 
 	def test_the_gap_is_actual_minus_estimate(self):
 		dossier = self.cost_dossier(("Assurance", "Valeur", 50))
-		dossier.frais[0].montant_reel = 62.5
+		# the actual amount is the server's (an invoice sets it); stand in for one, then save
+		frappe.db.set_value("Dossier Importation Frais", dossier.frais[0].name, "montant_reel", 62.5)
+		dossier.reload()
 		dossier.save()
 		self.assertEqual(flt(dossier.frais[0].ecart), 12.5)
 		# once costs are invoiced the percentage follows the actual total
@@ -383,6 +385,152 @@ class TestPostedAndFinalised(CostTestCase):
 		self.refresh(dossier)
 		self.assertEqual(dossier.couts_finalises, 0)
 		self.assertEqual(dossier.status, "Réceptionné")
+
+
+class TestServerOwnedState(CostTestCase):
+	"""A user save (the REST API or the form, without `from_linked_document`) cannot set what the server computes."""
+
+	def closed_dossier(self):
+		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg"})
+		dossier = self.received_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name)).submit()
+		api.close_dossier(dossier.name)
+		dossier.reload()
+		self.assertEqual(dossier.status, "Clôturé")
+		return dossier
+
+	def saved(self, dossier, fields):
+		return frappe.db.get_value("Dossier Importation", dossier.name, fields)
+
+	def test_a_user_save_cannot_close_the_dossier(self):
+		dossier = self.received_dossier()
+		dossier.status = "Clôturé"
+		dossier.save()
+		self.assertEqual(self.saved(dossier, "status"), "Réceptionné")
+
+	def test_a_user_save_cannot_finalise_the_costs(self):
+		dossier = self.received_dossier()
+		self.cost_invoice(dossier, ("Assurance", 30))
+		dossier.reload()
+		dossier.couts_finalises = 1
+		dossier.status = "Coûts finalisés"
+		dossier.save()
+		self.assertEqual(self.saved(dossier, ["couts_finalises", "status"]), (0, "Réceptionné"))
+
+	def test_a_user_save_cannot_reopen_a_closed_dossier(self):
+		dossier = self.closed_dossier()
+		dossier.status = "Réceptionné"
+		with self.assertRaisesRegex(frappe.ValidationError, "est clôturé"):
+			dossier.save()
+		self.assertEqual(self.saved(dossier, "status"), "Clôturé")
+
+	def test_a_closed_dossier_refuses_a_user_save(self):
+		dossier = self.closed_dossier()
+		dossier.remarques = "Modifié après la clôture"
+		with self.assertRaisesRegex(frappe.ValidationError, "est clôturé"):
+			dossier.save()
+
+	def test_a_user_save_cannot_change_the_reception_rows(self):
+		dossier = self.two_item_dossier()
+		other = self.received_dossier()
+		foreign = other.receptions[0]
+
+		def snapshot(doc):
+			return [
+				(r.name, r.purchase_receipt_item, r.item_code, flt(r.qty), flt(r.base_net_amount))
+				for r in doc.receptions
+			]
+
+		saved = snapshot(dossier)
+		dossier.receptions[0].purchase_receipt_item = foreign.purchase_receipt_item
+		dossier.receptions[0].base_net_amount = 1
+		dossier.receptions[1].qty = 999
+		dossier.receptions.reverse()
+		dossier.append(
+			"receptions",
+			{
+				"purchase_order_item": foreign.purchase_order_item,
+				"purchase_receipt": foreign.purchase_receipt,
+				"purchase_receipt_item": foreign.purchase_receipt_item,
+				"item_code": foreign.item_code,
+				"qty": 1,
+				"stock_qty": 1,
+				"base_net_amount": 5000,
+			},
+		)
+		dossier.save()
+		dossier.reload()
+		self.assertEqual(snapshot(dossier), saved)
+		other.reload()
+		self.assertEqual(snapshot(other)[0][1], foreign.purchase_receipt_item)
+
+	def test_a_user_save_cannot_change_the_actual_or_posted_amount(self):
+		dossier = self.received_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		dossier.reload()
+		row = dossier.frais[0]
+		row.montant_reel, row.montant_comptabilise, row.ecart = 1, 400, 0
+		row.montant_estime, row.methode = 350, "Valeur"  # the user's own fields
+		dossier.save()
+		dossier.reload()
+		row = dossier.frais[0]
+		self.assertEqual((flt(row.montant_reel), flt(row.montant_comptabilise), flt(row.ecart)), (400, 0, 50))
+		self.assertEqual((flt(row.montant_estime), row.methode), (350, "Valeur"))
+		self.assertEqual(flt(dossier.total_frais_reel), 400)
+
+	def test_a_new_cost_line_starts_without_actual_or_posted_amount(self):
+		dossier = self.received_dossier()
+		dossier.append(
+			"frais",
+			{
+				"type_frais": "Assurance",
+				"montant_estime": 20,
+				"montant_reel": 500,
+				"montant_comptabilise": 500,
+			},
+		)
+		dossier.save()
+		dossier.reload()
+		row = dossier.frais[0]
+		self.assertEqual((flt(row.montant_reel), flt(row.montant_comptabilise), flt(row.ecart)), (0, 0, -20))
+
+	def test_a_cost_line_with_an_actual_amount_cannot_be_removed_or_retyped(self):
+		dossier = self.received_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		dossier.reload()
+		dossier.set("frais", [])
+		with self.assertRaisesRegex(frappe.ValidationError, "ne peut pas être retirée"):
+			dossier.save()
+		dossier.reload()
+		dossier.frais[0].type_frais = "Assurance"
+		with self.assertRaisesRegex(frappe.ValidationError, "ne peut pas être retirée"):
+			dossier.save()
+
+	def test_a_cost_line_without_an_actual_amount_can_be_removed(self):
+		dossier = self.received_dossier()
+		dossier.append("frais", {"type_frais": "Assurance", "montant_estime": 20})
+		dossier.save()
+		dossier.set("frais", [])
+		dossier.save()
+		dossier.reload()
+		self.assertEqual(len(dossier.frais), 0)
+
+	def test_a_user_save_cannot_set_the_received_quantity(self):
+		order = self.order()
+		dossier = self.dossier()
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		dossier.reload()
+		dossier.articles[0].received_qty = dossier.articles[0].qty
+		dossier.save()
+		dossier.reload()
+		self.assertEqual((flt(dossier.articles[0].received_qty), dossier.status), (0, "Commandé"))
+
+	def test_a_received_line_cannot_be_removed(self):
+		dossier = self.received_dossier()
+		dossier.set("articles", [])
+		with self.assertRaisesRegex(frappe.ValidationError, "déjà reçu"):
+			dossier.save()
 
 
 class TestVoucher(CostTestCase):

@@ -4,11 +4,54 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
-from trade_import.dossier.rules import FROM_ITEM, FROM_LIST, compute_status, packing_values, unit_weight_kg
+from trade_import.dossier.rules import (
+	FROM_ITEM,
+	FROM_LIST,
+	STATUS_CLOSED,
+	compute_status,
+	packing_values,
+	unit_weight_kg,
+)
 
 # ---------------------------------------------------------------------------------------------
 # Validation of a Dossier
 # ---------------------------------------------------------------------------------------------
+
+
+def keep_server_state(doc) -> None:
+	"""On a user save, what the receipts and vouchers give comes from the saved Dossier, not the client.
+
+	A closed Dossier takes no user save. The reception rows (rows, order, values), the received
+	quantity and last receipt of each item line, and `couts_finalises` are the saved ones; the
+	status is then recomputed from them, so a user save never reaches "Clôturé" (only
+	`close_dossier` closes) and never leaves it. A received item line cannot be removed: its
+	reception rows would stay. Receipts, invoices, vouchers, cash entries and `close_dossier` save
+	with `from_linked_document` and do not come here.
+	"""
+	before = None if doc.is_new() else doc.get_doc_before_save()
+	if before and before.status == STATUS_CLOSED:
+		frappe.throw(
+			_("Le dossier {0} est clôturé.").format(frappe.bold(doc.name)), title=_("Dossier clôturé")
+		)
+	saved_lines = {row.purchase_order_item: row for row in before.articles} if before else {}
+	saved_receptions = list(before.receptions) if before else []
+	kept = {row.purchase_order_item for row in doc.articles}
+	for po_item, row in saved_lines.items():
+		received = flt(row.received_qty) or any(r.purchase_order_item == po_item for r in saved_receptions)
+		if po_item not in kept and received:
+			frappe.throw(
+				_("L'article {0} est déjà reçu dans ce dossier : sa ligne ne peut pas être retirée.").format(
+					frappe.bold(row.item_code or "?")
+				),
+				title=_("Ligne reçue"),
+			)
+	for row in doc.articles:
+		saved = saved_lines.get(row.purchase_order_item)
+		row.received_qty = flt(saved.received_qty) if saved else 0
+		row.purchase_receipt = saved.purchase_receipt if saved else None
+	doc.set("receptions", [row.as_dict() for row in saved_receptions])
+	doc.couts_finalises = before.couts_finalises if before else 0
+	doc.status = before.status if before else None
 
 
 def prepare_lines(doc) -> None:

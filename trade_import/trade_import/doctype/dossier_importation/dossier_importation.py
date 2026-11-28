@@ -7,6 +7,10 @@ class DossierImportation(Document):
 	"""One shipment: its orders, receipts and costs. The logic is in trade_import.dossier."""
 
 	def validate(self):
+		if not self.flags.get("from_linked_document"):
+			# A user save (form or REST API): what the server computes comes from the saved Dossier.
+			lines.keep_server_state(self)
+			costs.keep_cost_amounts(self)
 		lines.check_lines(self)
 		lines.prepare_lines(self)
 		lines.set_totals(self)
