@@ -27,7 +27,10 @@ frappe.ui.form.on("Dossier Importation", {
 		);
 		const lines = frm.doc.frais || [];
 		const articles = frm.doc.articles || [];
-		const received = articles.length && articles.every((row) => row.received_qty >= row.qty);
+		// Same comparison as the server's create_voucher.
+		const received =
+			articles.length &&
+			articles.every((row) => flt(row.received_qty, 6) >= flt(row.qty, 6));
 		const has_unposted = lines.some((row) => to_post(row) !== 0);
 		// A late invoice or cash cost reopens the Dossier on the server; the button does not wait for that.
 		if (received && has_unposted) {
@@ -260,12 +263,14 @@ function finalise_costs(frm) {
 }
 
 function close_dossier(frm) {
-	frappe.confirm(__("Clôturer ce dossier ? Cette étape ne se défait pas."), () => {
-		frappe.call({
-			method: "trade_import.dossier.api.close_dossier",
-			args: { dossier: frm.doc.name },
-			freeze: true,
-			callback: () => frm.reload_doc(),
+	save_first(frm, () => {
+		frappe.confirm(__("Clôturer ce dossier ? Cette étape ne se défait pas."), () => {
+			frappe.call({
+				method: "trade_import.dossier.api.close_dossier",
+				args: { dossier: frm.doc.name },
+				freeze: true,
+				callback: () => frm.reload_doc(),
+			});
 		});
 	});
 }
@@ -378,18 +383,27 @@ function open_split_dialog(frm, rows) {
 		primary_action_label: __("Enregistrer"),
 		primary_action(values) {
 			const line = find_line(values.frais);
+			const manual = line.methode === "Montant manuel";
+			const df = frappe.meta.get_docfield(line.doctype, "montant_reel", line.parent);
+			const precision = frappe.meta.get_field_precision(df, line);
+			// Same rounding as split.py: each amount half-up to the currency precision, then summed.
 			const parts = {};
 			let total = 0;
 			(dialog.fields_dict.parts.df.data || []).forEach((r) => {
-				parts[r.purchase_receipt_item] = flt(r.part);
-				total += flt(r.part);
+				const part = manual
+					? flt(r.part, precision, null, "Commercial Rounding")
+					: flt(r.part);
+				parts[r.purchase_receipt_item] = part;
+				total += part;
 			});
-			if (line.methode === "Pourcentage") {
+			total = flt(total, manual ? precision : 4);
+			if (!manual) {
 				if (Object.values(parts).some((part) => part < 0)) {
 					frappe.msgprint(__("Un pourcentage ne peut pas être négatif."));
 					return;
 				}
-				if (Math.abs(total - 100) > 0.01) {
+				// split.py _PERCENT_TOLERANCE; rounded so float noise does not refuse 99.9999.
+				if (flt(Math.abs(total - 100), 6) > 0.0001) {
 					frappe.msgprint(
 						__("Les pourcentages doivent faire 100 au total (actuellement {0}).", [
 							flt(total, 4),
@@ -399,27 +413,29 @@ function open_split_dialog(frm, rows) {
 				}
 			} else {
 				const target = to_post(line);
-				const df = frappe.meta.get_docfield(line.doctype, "montant_reel", line.parent);
-				const precision = frappe.meta.get_field_precision(df, line);
-				if (Object.values(parts).some((part) => part * target < 0)) {
+				const amounts = Object.values(parts);
+				if (
+					amounts.some((part) => part * target < 0) ||
+					(!target && amounts.some((part) => part !== 0))
+				) {
 					frappe.msgprint(
 						__("Chaque montant doit être du même signe que le montant à répartir.")
 					);
 					return;
 				}
-				if (flt(total, precision) !== target) {
+				if (total !== target) {
 					frappe.msgprint(
 						__("Les montants doivent totaliser {0} (actuellement {1}).", [
 							format_currency(target),
-							format_currency(flt(total, precision)),
+							format_currency(total),
 						])
 					);
 					return;
 				}
 			}
 			frappe.model.set_value(line.doctype, line.name, "repartition", JSON.stringify(parts));
-			dialog.hide();
-			frm.save();
+			// Close only once saved: a refused save keeps the dialog and its figures on screen.
+			frm.save().then(() => dialog.hide());
 		},
 	});
 	dialog.show();
