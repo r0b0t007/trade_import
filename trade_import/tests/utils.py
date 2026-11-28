@@ -5,8 +5,13 @@ from contextlib import contextmanager
 import frappe
 
 
-def make_user(email: str, *roles: str) -> str:
-	"""A desk user with exactly these roles. The test's rollback removes it; its cached roles are cleared."""
+def make_user(email: str, *roles: str, case=None) -> str:
+	"""A desk user with exactly these roles. The test's rollback removes it; its cached roles are cleared.
+
+	Pass the test case as `case` to clear the user's cache again at cleanup.
+	"""
+	if case is not None:
+		case.addCleanup(frappe.clear_cache, user=email)
 	if not frappe.db.exists("User", email):
 		frappe.get_doc(
 			{

@@ -664,11 +664,13 @@ def create_voucher(dossier: str) -> str:
 	The Dossier row is locked for the transaction (as in `voucher_validate`): two vouchers made or
 	submitted at the same moment cannot both take the same cost.
 
-	The user needs write on the Dossier and `access.require_finalise`; the draft is written by the
-	server, and submitting it needs the user's own Landed Cost Voucher rights.
+	The user needs write on the Dossier (checked before the lock) and `access.require_finalise`;
+	the draft is written by the server, and submitting it needs the user's own Landed Cost Voucher
+	rights.
 	"""
+	# Rights first: a user without access must not lock the row or learn whether the name exists.
+	frappe.has_permission("Dossier Importation", "write", dossier, throw=True)
 	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
-	doc.check_permission("write")
 	access.require_finalise()
 	_check_dossier_open(doc.name)
 	if frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 0}):

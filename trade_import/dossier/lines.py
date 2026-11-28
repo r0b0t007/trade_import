@@ -26,12 +26,13 @@ def keep_server_state(doc) -> None:
 	"""On a user save, what the receipts and vouchers give comes from the saved Dossier, not the client.
 
 	A closed Dossier takes no user save. The reception rows (rows, order, values), the received
-	quantity and last receipt of each item line, and `couts_finalises` are the saved ones; a saved
-	item line also keeps the figures it copied from its order (`ORDER_FIELDS`), so a REST save
-	cannot shift the line values or the cost ratio. The status is then recomputed from them, so a
-	user save never reaches "Clôturé" (only `close_dossier` closes) and never leaves it. A received item line cannot be removed: its
-	reception rows would stay. Receipts, invoices, vouchers, cash entries and `close_dossier` save
-	with `from_linked_document` and do not come here.
+	quantity and last receipt of each item line, and `couts_finalises` are the saved ones; a
+	saved item line also keeps the figures it copied from its order (`ORDER_FIELDS`), so a REST
+	save cannot shift the line values or the cost ratio. The status is then recomputed from
+	them, so a user save never reaches "Clôturé" (only `close_dossier` closes) and never leaves
+	it. A received item line cannot be removed: its reception rows would stay. Receipts,
+	invoices, vouchers, cash entries and `close_dossier` save with `from_linked_document` and do
+	not come here.
 	"""
 	before = None if doc.is_new() else doc.get_doc_before_save()
 	if before and before.status == STATUS_CLOSED:
