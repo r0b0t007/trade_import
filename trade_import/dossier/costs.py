@@ -551,7 +551,7 @@ def _check_postable(items: dict[str, float], charges: list[tuple], precision: in
 		if len(charges) > 1:
 			frappe.throw(
 				_(
-					"Le bon serait négatif avec plusieurs comptes de charges, ce que le stock ne comptabilise pas correctement : comptabilisez ces avoirs avec une nouvelle facture de frais ou à la main."
+					"Le bon serait négatif avec plusieurs comptes de charges, ce que le stock ne comptabilise pas correctement : comptabilisez ces avoirs avec une nouvelle facture de frais ou un frais en espèces, ou à la main."
 				),
 				title=_("Bon négatif impossible"),
 			)
@@ -581,7 +581,7 @@ def _check_postable(items: dict[str, float], charges: list[tuple], precision: in
 	if any(flt(already.get(key)) + amount < 0 for key, amount in items.items()):
 		frappe.throw(
 			_(
-				"Les avoirs de frais dépassent les frais à comptabiliser : le bon serait négatif. Comptabilisez-les avec une nouvelle facture de frais ou à la main."
+				"Les avoirs de frais dépassent les frais à comptabiliser : le bon serait négatif. Comptabilisez-les avec une nouvelle facture de frais ou un frais en espèces, ou à la main."
 			),
 			title=_("Avoir trop élevé"),
 		)
@@ -735,6 +735,46 @@ def voucher_on_cancel(doc, method=None) -> None:
 	_refresh_after_voucher(doc)
 
 
+def _default_cash_expense_account(company: str) -> str | None:
+	"""The first enabled leaf "Expenses Included In Valuation" account by name, else the company's default."""
+	return frappe.db.get_value(
+		"Account",
+		{
+			"company": company,
+			"account_type": "Expenses Included In Valuation",
+			"is_group": 0,
+			"disabled": 0,
+		},
+		"name",
+		order_by="name asc",
+	) or frappe.get_cached_value("Company", company, "default_expense_account")
+
+
+def _check_receipt(justificatif: str | None) -> None:
+	"""The receipt is the file_url of an uploaded File, never an outside link."""
+	if not justificatif:
+		frappe.throw(_("Joignez un justificatif : un reçu ou un bon de caisse signé."))
+	if justificatif.lower().startswith(("http://", "https://")) or not frappe.db.exists(
+		"File", {"file_url": justificatif, "is_folder": 0}
+	):
+		frappe.throw(
+			_(
+				"Le justificatif {0} n'est pas un fichier téléversé : joignez un reçu ou un bon de caisse signé."
+			).format(frappe.bold(justificatif)),
+			title=_("Justificatif introuvable"),
+		)
+
+
+def _check_cash_type(type_frais: str) -> None:
+	if not frappe.db.get_value("Type Frais Importation", type_frais, "autorise_especes"):
+		frappe.throw(
+			_("Le type de frais {0} ne peut pas être payé en espèces : il demande une facture.").format(
+				frappe.bold(type_frais)
+			),
+			title=_("Type de frais non autorisé en espèces"),
+		)
+
+
 def create_cash_cost(
 	dossier: str,
 	type_frais: str,
@@ -756,17 +796,10 @@ def create_cash_cost(
 		frappe.throw(_("Le montant du frais doit être supérieur à zéro."))
 	if not (description or "").strip():
 		frappe.throw(_("Une description est nécessaire : qui a été payé, et pour quoi."))
-	if not justificatif:
-		frappe.throw(_("Joignez un justificatif : un reçu ou un bon de caisse signé."))
+	_check_receipt(justificatif)
+	_check_cash_type(type_frais)
 	cash = frappe.get_cached_value("Company", doc.company, "default_cash_account")
-	expense = (
-		expense_account
-		or frappe.db.get_value(
-			"Account",
-			{"company": doc.company, "account_type": "Expenses Included In Valuation", "is_group": 0},
-		)
-		or frappe.get_cached_value("Company", doc.company, "default_expense_account")
-	)
+	expense = expense_account or _default_cash_expense_account(doc.company)
 	if not cash or not expense:
 		frappe.throw(_("La société doit avoir un compte de caisse et un compte de charges par défaut."))
 	_check_expense_account(expense, _("Frais en espèces"))
@@ -794,7 +827,21 @@ def create_cash_cost(
 
 def cash_entry_validate(doc, method=None) -> None:
 	"""A Journal Entry with a cost type is a cash cost of a Dossier: it must follow the rules."""
+	reversed_entry = doc.get("reversal_of")
+	if reversed_entry and frappe.db.get_value("Journal Entry", reversed_entry, "type_frais_importation"):
+		# ERPNext's reverse button copies no custom field: the cost would stay in the stock
+		frappe.throw(
+			_(
+				"Un frais en espèces ne se contre-passe pas : annulez-le (après avoir annulé le bon de coût d'achat qui le couvre, s'il y en a un)."
+			),
+			title=_("Contre-passation impossible"),
+		)
 	if not doc.get("type_frais_importation"):
+		if doc.get("dossier_importation"):
+			frappe.throw(
+				_("Une écriture liée à un dossier d'importation doit porter un type de frais."),
+				title=_("Type de frais manquant"),
+			)
 		return
 	if doc.voucher_type != "Cash Entry":
 		frappe.throw(
@@ -812,10 +859,51 @@ def cash_entry_validate(doc, method=None) -> None:
 	if company != doc.company:
 		frappe.throw(_("Le dossier appartient à une autre société."), title=_("Société différente"))
 	_check_dossier_open(doc.dossier_importation)
-	if not doc.get("justificatif"):
-		frappe.throw(_("Joignez un justificatif : un reçu ou un bon de caisse signé."))
+	_check_cash_type(doc.type_frais_importation)
+	_check_receipt(doc.get("justificatif"))
 	if not (doc.get("user_remark") or "").strip():
 		frappe.throw(_("Une description est nécessaire : qui a été payé, et pour quoi."))
+	_check_cash_currency_and_date(doc)
+	_check_cash_rows(doc)
+
+
+def _check_cash_currency_and_date(doc) -> None:
+	currency = frappe.get_cached_value("Company", doc.company, "default_currency")
+	wrong_currency = doc.get("multi_currency") or any(
+		(account_currency := frappe.get_cached_value("Account", row.account, "account_currency"))
+		and account_currency != currency
+		for row in doc.accounts
+	)
+	if wrong_currency:
+		frappe.throw(
+			_("Un frais en espèces est en devise de la société ({0}) uniquement.").format(currency),
+			title=_("Devise non autorisée"),
+		)
+	if frappe.utils.getdate(doc.posting_date) > frappe.utils.getdate():
+		frappe.throw(
+			_("La date d'un frais en espèces ne peut pas être dans le futur."), title=_("Date invalide")
+		)
+
+
+def _check_cash_rows(doc) -> None:
+	"""One expense debit, cash or bank credits, no negative amount (ERPNext flips those to the other side)."""
+	for row in doc.accounts:
+		amounts = [
+			flt(row.get(field))
+			for field in ("debit", "credit", "debit_in_account_currency", "credit_in_account_currency")
+		]
+		if any(amount < 0 for amount in amounts):
+			frappe.throw(
+				_("Ligne {0} : un frais en espèces n'accepte pas de montant négatif.").format(row.idx),
+				title=_("Montant négatif"),
+			)
+		if (flt(row.debit) > 0) == (flt(row.credit) > 0):
+			frappe.throw(
+				_("Ligne {0} : une ligne a un montant au débit ou au crédit, pas les deux ni aucun.").format(
+					row.idx
+				),
+				title=_("Ligne invalide"),
+			)
 	debits = [row for row in doc.accounts if flt(row.debit) > 0]
 	if len(debits) != 1:
 		frappe.throw(_("Un frais en espèces a une seule ligne au débit : le compte de charge."))

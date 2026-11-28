@@ -4,15 +4,16 @@
  "creation": "2026-11-27 09:00:00",
  "doctype": "DocType",
  "engine": "InnoDB",
- "field_order": ["nom", "methode_par_defaut", "description"],
+ "field_order": ["nom", "methode_par_defaut", "autorise_especes", "description"],
  "fields": [
   {"fieldname": "nom", "fieldtype": "Data", "in_list_view": 1, "label": "Nom", "reqd": 1, "unique": 1},
   {"default": "Valeur", "fieldname": "methode_par_defaut", "fieldtype": "Select", "in_list_view": 1, "label": "Méthode de répartition par défaut", "options": "Valeur\nQuantité\nPoids\nVolume\nPourcentage\nMontant manuel", "reqd": 1},
+  {"default": "0", "description": "Ce type de frais peut être payé en espèces, sans facture (manutention, portefaix, droits de guichet du port...).", "fieldname": "autorise_especes", "fieldtype": "Check", "label": "Autorisé en espèces"},
   {"fieldname": "description", "fieldtype": "Small Text", "label": "Description"}
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-27 09:00:00",
+ "modified": "2026-11-28 12:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Type Frais Importation",

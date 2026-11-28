@@ -1,22 +1,22 @@
 frappe.ui.form.on("Dossier Importation", {
 	refresh(frm) {
-		if (frm.is_new()) return;
-		const open_for_changes =
-			frm.perm[0].write && !["Coûts finalisés", "Clôturé"].includes(frm.doc.status);
-		if (!open_for_changes) return;
+		if (frm.is_new() || !frm.perm[0].write || frm.doc.status === "Clôturé") return;
 		const group = __("Actions");
-		frm.add_custom_button(
-			__("Récupérer les commandes"),
-			() => save_first(frm, () => show_order_dialog(frm)),
-			group
-		);
-		const to_receive = (frm.doc.articles || []).some((row) => row.qty > row.received_qty);
-		if (to_receive) {
+		// A late cash cost on a finalised Dossier reopens it, like a late invoice.
+		if (frm.doc.status !== "Coûts finalisés") {
 			frm.add_custom_button(
-				__("Créer la réception"),
-				() => save_first(frm, () => create_receipts(frm)),
+				__("Récupérer les commandes"),
+				() => save_first(frm, () => show_order_dialog(frm)),
 				group
 			);
+			const to_receive = (frm.doc.articles || []).some((row) => row.qty > row.received_qty);
+			if (to_receive) {
+				frm.add_custom_button(
+					__("Créer la réception"),
+					() => save_first(frm, () => create_receipts(frm)),
+					group
+				);
+			}
 		}
 		frm.add_custom_button(
 			__("Ajouter un frais en espèces"),
@@ -55,6 +55,7 @@ function show_cash_dialog(frm) {
 				options: "Type Frais Importation",
 				label: __("Type de frais"),
 				reqd: 1,
+				get_query: () => ({ filters: { autorise_especes: 1 } }),
 			},
 			{ fieldname: "amount", fieldtype: "Currency", label: __("Montant"), reqd: 1 },
 			{
