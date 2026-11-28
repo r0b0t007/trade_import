@@ -30,6 +30,10 @@ fixtures = [
 					"Purchase Invoice Item-type_frais_importation",
 					"Landed Cost Voucher-dossier_importation",
 					"Landed Cost Voucher-avoirs_frais",
+					"Landed Cost Voucher-entrees_especes",
+					"Journal Entry-dossier_importation",
+					"Journal Entry-type_frais_importation",
+					"Journal Entry-justificatif",
 				],
 			]
 		],
@@ -236,6 +240,12 @@ doc_events = {
 		"before_cancel": "trade_import.dossier.costs.voucher_before_cancel",
 		"on_submit": "trade_import.dossier.costs.voucher_on_submit",
 		"on_cancel": "trade_import.dossier.costs.voucher_on_cancel",
+	},
+	"Journal Entry": {
+		"validate": "trade_import.dossier.costs.cash_entry_validate",
+		"before_cancel": "trade_import.dossier.costs.cash_entry_before_cancel",
+		"on_submit": "trade_import.dossier.costs.cash_entry_on_submit",
+		"on_cancel": "trade_import.dossier.costs.cash_entry_on_cancel",
 	},
 	"Stock Entry": {
 		"on_submit": "trade_import.stock_comptable.on_submit_stock_voucher",

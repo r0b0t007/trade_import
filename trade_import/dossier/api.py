@@ -164,6 +164,22 @@ def finalise_costs(dossier: str) -> str:
 
 
 @frappe.whitelist()
+def add_cash_cost(
+	dossier: str,
+	type_frais: str,
+	amount: float,
+	description: str,
+	justificatif: str,
+	posting_date: str | None = None,
+	expense_account: str | None = None,
+) -> str:
+	"""Record a cost paid in cash, with a description and a receipt, on the Dossier."""
+	return costs.create_cash_cost(
+		dossier, type_frais, amount, description, justificatif, posting_date, expense_account or None
+	)
+
+
+@frappe.whitelist()
 def close_dossier(dossier: str) -> None:
 	"""Close a Dossier whose costs are finalised and that has no draft document left."""
 	doc = frappe.get_doc("Dossier Importation", dossier)

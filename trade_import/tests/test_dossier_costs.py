@@ -1237,3 +1237,231 @@ class TestVoucherLedger(CostTestCase):
 
 	def test_a_credit_note_with_perpetual_inventory_off(self):
 		self.credit_note_run(False)
+
+	def test_a_cost_invoice_and_a_cash_cost_in_one_voucher(self):
+		self.set_perpetual(True)
+		frappe.db.set_value(
+			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
+		)
+		dossier = self.received_dossier()
+		cash_account = frappe.get_cached_value("Company", self.company, "default_cash_account")
+		cash_before = self.balance(cash_account)
+		self.cost_invoice(dossier, ("Fret international", 400, self.cost_account))
+		costs.create_cash_cost(
+			dossier.name,
+			"Transport local",
+			150,
+			"Manutention au port, bon n° 12",
+			"/files/recu-12.pdf",
+			expense_account=self.cost_account,
+		)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		voucher.submit()
+		dossier.reload()
+		self.assertEqual(self.balance(self.cost_account), 0)  # 400 + 150 debited, 550 credited by the voucher
+		self.assertEqual(self.balance(cash_account) - cash_before, -150)
+		self.assertEqual(self.balance(self.account("Stock")), self.GOODS + 550)
+		self.assertEqual(self.stock_value(dossier), self.GOODS + 550)
+		self.assert_item_values(dossier, {2700: (550, 3250)})
+		self.assertEqual(sum(flt(r.montant_comptabilise) for r in dossier.frais), 550)
+
+
+class TestCashCosts(CostTestCase):
+	def weighted_dossier(self):
+		frappe.db.set_value(
+			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
+		)
+		return self.received_dossier()
+
+	def cash(
+		self,
+		dossier,
+		type_frais="Transport local",
+		amount=150,
+		description="Manutention au port, bon n° 12",
+		justificatif="/files/recu-12.pdf",
+		**fields,
+	):
+		return costs.create_cash_cost(dossier.name, type_frais, amount, description, justificatif, **fields)
+
+	def hand_made_entry(self, credit_account=None, debit_account=None, **fields):
+		cash = frappe.get_cached_value("Company", self.company, "default_cash_account")
+		expense = frappe.get_cached_value("Company", self.company, "default_expense_account")
+		cost_center = frappe.get_cached_value("Company", self.company, "cost_center")
+		return frappe.get_doc(
+			{
+				"doctype": "Journal Entry",
+				"voucher_type": "Cash Entry",
+				"company": self.company,
+				"posting_date": frappe.utils.nowdate(),
+				"accounts": [
+					{
+						"account": debit_account or expense,
+						"debit_in_account_currency": 40,
+						"cost_center": cost_center,
+					},
+					{
+						"account": credit_account or cash,
+						"credit_in_account_currency": 40,
+						"cost_center": cost_center,
+					},
+				],
+				**fields,
+			}
+		)
+
+	def test_a_cash_cost_is_a_submitted_cash_entry_linked_to_the_dossier(self):
+		dossier = self.weighted_dossier()
+		name = self.cash(dossier)
+		entry = frappe.get_doc("Journal Entry", name)
+		self.assertEqual(
+			(entry.docstatus, entry.voucher_type, entry.dossier_importation), (1, "Cash Entry", dossier.name)
+		)
+		self.assertEqual(entry.type_frais_importation, "Transport local")
+		self.assertEqual(entry.justificatif, "/files/recu-12.pdf")
+		self.assertEqual(entry.user_remark, "Manutention au port, bon n° 12")
+		self.assertEqual(flt(entry.total_debit), 150)
+		credit = next(a for a in entry.accounts if flt(a.credit) > 0)
+		self.assertEqual(
+			credit.account, frappe.get_cached_value("Company", self.company, "default_cash_account")
+		)
+
+	def test_it_sets_the_actual_amount_like_an_invoice(self):
+		dossier = self.weighted_dossier()
+		self.cash(dossier)
+		self.cost_invoice(dossier, ("Transport local", 50))
+		dossier.reload()
+		row = dossier.frais[0]
+		self.assertEqual(
+			(row.type_frais, flt(row.montant_reel), row.methode), ("Transport local", 200, "Poids")
+		)
+
+	def test_what_is_needed_to_record_it(self):
+		dossier = self.weighted_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "montant"):
+			self.cash(dossier, amount=0)
+		with self.assertRaisesRegex(frappe.ValidationError, "description"):
+			self.cash(dossier, description="  ")
+		with self.assertRaisesRegex(frappe.ValidationError, "justificatif"):
+			self.cash(dossier, justificatif="")
+
+	def test_a_closed_dossier_takes_no_cash_cost(self):
+		dossier = self.weighted_dossier()
+		frappe.db.set_value("Dossier Importation", dossier.name, "status", "Clôturé")
+		with self.assertRaisesRegex(frappe.ValidationError, "clôtur"):
+			self.cash(dossier)
+
+	def test_a_hand_made_entry_with_a_cost_type_needs_the_rules(self):
+		dossier = self.weighted_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "dossier"):
+			self.hand_made_entry(
+				type_frais_importation="Autre", user_remark="x", justificatif="/files/x"
+			).insert()
+		with self.assertRaisesRegex(frappe.ValidationError, "justificatif"):
+			self.hand_made_entry(
+				type_frais_importation="Autre", dossier_importation=dossier.name, user_remark="x"
+			).insert()
+
+	def test_a_hand_made_entry_crediting_a_non_cash_account_is_refused(self):
+		dossier = self.weighted_dossier()
+		other = self.make_account("_Test DI Not Cash", root_type="Asset")
+		entry = self.hand_made_entry(
+			credit_account=other,
+			type_frais_importation="Autre",
+			dossier_importation=dossier.name,
+			user_remark="x",
+			justificatif="/files/x",
+		)
+		with self.assertRaisesRegex(frappe.ValidationError, "caisse ou de banque"):
+			entry.insert()
+
+	def test_a_cash_entry_on_a_tax_account_is_refused(self):
+		dossier = self.weighted_dossier()
+		tax = self.make_account("_Test DI Tax Account", root_type="Liability", account_type="Tax")
+		entry = self.hand_made_entry(
+			debit_account=tax,
+			type_frais_importation="Autre",
+			dossier_importation=dossier.name,
+			user_remark="x",
+			justificatif="/files/x",
+		)
+		with self.assertRaisesRegex(frappe.ValidationError, "compte de taxe"):
+			entry.insert()
+
+	def test_the_voucher_includes_cash_costs_and_counts_them_when_submitted(self):
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		cash_entry = self.cash(dossier, "Transport local", 150)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(flt(voucher.total_taxes_and_charges), 550)
+		self.assertEqual([v.vendor_invoice for v in voucher.vendor_invoices], [invoice.name])
+		self.assertEqual(json.loads(voucher.entrees_especes), [cash_entry])
+		self.assertEqual(flt(voucher.items[0].applicable_charges), 550)
+		voucher.submit()
+		dossier.reload()
+		self.assertEqual(dossier.status, "Coûts finalisés")
+		self.assertEqual(sum(flt(r.montant_comptabilise) for r in dossier.frais), 550)
+		voucher.cancel()
+		dossier.reload()
+		self.assertEqual(dossier.status, "Réceptionné")
+		self.assertEqual(sum(flt(r.montant_comptabilise) for r in dossier.frais), 0)
+
+	def test_a_voucher_can_be_made_of_cash_costs_only(self):
+		dossier = self.weighted_dossier()
+		self.cash(dossier, "Transport local", 150)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(len(voucher.vendor_invoices), 0)
+		self.assertEqual(flt(voucher.total_taxes_and_charges), 150)
+
+	def test_a_cash_entry_already_in_a_voucher_is_not_taken_again(self):
+		dossier = self.weighted_dossier()
+		self.cash(dossier, "Transport local", 150)
+		first = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		first.submit()
+		with self.assertRaisesRegex(frappe.ValidationError, "facture de frais"):
+			costs.create_voucher(dossier.name)
+		self.cash(dossier, "Autre", 20, "Frais de manutention supplémentaires, reçu n° 13")
+		second = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(flt(second.total_taxes_and_charges), 20)
+
+	def test_cancelling_a_cash_entry_takes_it_out_of_the_actual_amount(self):
+		dossier = self.weighted_dossier()
+		name = self.cash(dossier, "Transport local", 150)
+		frappe.get_doc("Journal Entry", name).cancel()
+		dossier.reload()
+		self.assertEqual(flt(dossier.frais[0].montant_reel), 0)
+
+	def test_a_covered_cash_entry_cannot_be_cancelled_before_its_voucher(self):
+		dossier = self.weighted_dossier()
+		name = self.cash(dossier, "Transport local", 150)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		voucher.submit()
+		with self.assertRaisesRegex(frappe.ValidationError, "annulez d'abord ce bon"):
+			frappe.get_doc("Journal Entry", name).cancel()
+		voucher.cancel()
+		frappe.get_doc("Journal Entry", name).cancel()
+		dossier.reload()
+		self.assertEqual(flt(dossier.frais[0].montant_reel), 0)
+
+	def test_the_dossier_of_a_submitted_cash_entry_cannot_change(self):
+		dossier = self.weighted_dossier()
+		other = self.dossier()
+		entry = frappe.get_doc("Journal Entry", self.cash(dossier))
+		entry.dossier_importation = other.name
+		with self.assertRaises(frappe.UpdateAfterSubmitError):
+			entry.save()
+
+	def test_a_draft_voucher_is_refused_at_submit_when_a_cash_entry_was_added_after(self):
+		dossier = self.weighted_dossier()
+		self.cash(dossier, "Transport local", 150)
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.cash(dossier, "Autre", 20, "Frais de manutention supplémentaires, reçu n° 13")
+		with self.assertRaisesRegex(frappe.ValidationError, "ne peut pas être modifié"):
+			voucher.submit()
+
+	def test_the_api_wrapper_checks_permission_and_returns_the_entry(self):
+		dossier = self.weighted_dossier()
+		name = api.add_cash_cost(
+			dossier.name, "Autre", 30, "Frais de dossier documentés", "/files/recu-30.pdf"
+		)
+		self.assertEqual(frappe.db.get_value("Journal Entry", name, "dossier_importation"), dossier.name)

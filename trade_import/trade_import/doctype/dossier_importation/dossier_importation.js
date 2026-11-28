@@ -18,6 +18,11 @@ frappe.ui.form.on("Dossier Importation", {
 				group
 			);
 		}
+		frm.add_custom_button(
+			__("Ajouter un frais en espèces"),
+			() => save_first(frm, () => show_cash_dialog(frm)),
+			group
+		);
 	},
 });
 
@@ -38,6 +43,70 @@ function save_first(frm, next) {
 	} else {
 		next();
 	}
+}
+
+function show_cash_dialog(frm) {
+	const dialog = new frappe.ui.Dialog({
+		title: __("Frais payé en espèces"),
+		fields: [
+			{
+				fieldname: "type_frais",
+				fieldtype: "Link",
+				options: "Type Frais Importation",
+				label: __("Type de frais"),
+				reqd: 1,
+			},
+			{ fieldname: "amount", fieldtype: "Currency", label: __("Montant"), reqd: 1 },
+			{
+				fieldname: "posting_date",
+				fieldtype: "Date",
+				label: __("Date"),
+				default: frappe.datetime.get_today(),
+				reqd: 1,
+			},
+			{
+				fieldname: "description",
+				fieldtype: "Small Text",
+				label: __("Qui a été payé, et pour quoi"),
+				reqd: 1,
+			},
+			{
+				fieldname: "justificatif",
+				fieldtype: "Attach",
+				label: __("Justificatif (reçu ou bon de caisse signé)"),
+				reqd: 1,
+			},
+			{
+				fieldname: "expense_account",
+				fieldtype: "Link",
+				options: "Account",
+				label: __("Compte de charges"),
+				description: __(
+					"Facultatif : par défaut, le compte de charges inclus dans la valorisation."
+				),
+				get_query: () => ({
+					filters: { company: frm.doc.company, root_type: "Expense", is_group: 0 },
+				}),
+			},
+		],
+		primary_action_label: __("Enregistrer"),
+		primary_action(values) {
+			frappe.call({
+				method: "trade_import.dossier.api.add_cash_cost",
+				args: { dossier: frm.doc.name, ...values },
+				freeze: true,
+				callback: ({ message }) => {
+					dialog.hide();
+					frappe.show_alert({
+						message: __("Frais enregistré : {0}", [frappe.utils.escape_html(message)]),
+						indicator: "green",
+					});
+					frm.reload_doc();
+				},
+			});
+		},
+	});
+	dialog.show();
 }
 
 function show_order_dialog(frm) {

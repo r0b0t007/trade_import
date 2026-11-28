@@ -4,6 +4,7 @@ import json
 
 import frappe
 from frappe import _
+from frappe.query_builder.custom import ConstantColumn
 from frappe.utils import flt
 
 from trade_import.dossier import rules, split
@@ -38,7 +39,7 @@ def prepare_costs(doc) -> None:
 	doc.pourcentage_frais = flt(base / goods * 100, 2) if goods else 0
 
 
-def _cost_lines(dossier: str, ignore_invoice: str | None = None) -> list[frappe._dict]:
+def _invoice_lines(dossier: str, ignore_document: str | None = None) -> list[frappe._dict]:
 	"""Submitted cost invoice lines of the Dossier, in company currency."""
 	invoice = frappe.qb.DocType("Purchase Invoice")
 	line = frappe.qb.DocType("Purchase Invoice Item")
@@ -48,7 +49,8 @@ def _cost_lines(dossier: str, ignore_invoice: str | None = None) -> list[frappe.
 		.on(line.parent == invoice.name)
 		.select(
 			line.type_frais_importation.as_("type_frais"),
-			line.parent.as_("invoice"),
+			line.parent.as_("document"),
+			ConstantColumn("invoice").as_("kind"),
 			line.expense_account,
 			line.base_net_amount,
 			invoice.claimed_landed_cost_amount.as_("claimed"),
@@ -63,28 +65,72 @@ def _cost_lines(dossier: str, ignore_invoice: str | None = None) -> list[frappe.
 		.orderby(invoice.posting_date)
 		.orderby(invoice.creation)
 	)
-	if ignore_invoice:
-		query = query.where(invoice.name != ignore_invoice)
+	if ignore_document:
+		query = query.where(invoice.name != ignore_document)
 	entries = query.run(as_dict=True)
-	covered = _covered_credit_notes(dossier)
+	covered = _covered_names(dossier, "avoirs_frais")
 	precision = frappe.get_precision("Dossier Importation Frais", "montant_reel")
 	totals: dict[str, float] = {}
 	for entry in entries:
-		totals[entry.invoice] = totals.get(entry.invoice, 0) + flt(entry.base_net_amount)
+		totals[entry.document] = totals.get(entry.document, 0) + flt(entry.base_net_amount)
 	for entry in entries:
-		entry.invoice_total = flt(totals[entry.invoice], precision)
+		entry.invoice_total = flt(totals[entry.document], precision)
 		if entry.is_return:
 			# ERPNext's claim is not made for returns: a credit note is posted when a submitted
 			# voucher of the Dossier lists it in `avoirs_frais`
-			entry.posted = entry.invoice in covered
+			entry.posted = entry.document in covered
 		else:
 			# posted: the invoice's claimed amount covers all its cost lines
 			entry.posted = flt(entry.claimed, precision) >= entry.invoice_total
 	return entries
 
 
-def _parse_credit_notes(raw, voucher: str | None = None) -> list[str]:
-	"""The credit-note names of an `avoirs_frais` value; invalid text is a French error."""
+def _cash_lines(dossier: str, ignore_document: str | None = None) -> list[frappe._dict]:
+	"""Submitted cash entries of the Dossier, one per Journal Entry, in company currency.
+
+	A cash entry is posted when a submitted voucher of the Dossier lists it in `entrees_especes`.
+	"""
+	entry = frappe.qb.DocType("Journal Entry")
+	row = frappe.qb.DocType("Journal Entry Account")
+	query = (
+		frappe.qb.from_(row)
+		.join(entry)
+		.on(row.parent == entry.name)
+		.select(
+			entry.type_frais_importation.as_("type_frais"),
+			entry.name.as_("document"),
+			ConstantColumn("cash").as_("kind"),
+			row.account.as_("expense_account"),
+			row.debit.as_("base_net_amount"),
+		)
+		.where(
+			(entry.docstatus == 1)
+			& (entry.dossier_importation == dossier)
+			& (entry.type_frais_importation.isnotnull())
+			& (entry.type_frais_importation != "")
+			& (row.debit > 0)
+		)
+		.orderby(entry.posting_date)
+		.orderby(entry.creation)
+	)
+	if ignore_document:
+		query = query.where(entry.name != ignore_document)
+	entries = query.run(as_dict=True)
+	covered = _covered_names(dossier, "entrees_especes")
+	for item in entries:
+		item.is_return = 0
+		item.claimed = 0
+		item.posted = item.document in covered
+	return entries
+
+
+def _cost_lines(dossier: str, ignore_document: str | None = None) -> list[frappe._dict]:
+	"""Submitted cost invoice lines and cash entries of the Dossier, oldest first within each kind."""
+	return _invoice_lines(dossier, ignore_document) + _cash_lines(dossier, ignore_document)
+
+
+def _parse_names(raw, voucher: str | None = None, label: str = "") -> list[str]:
+	"""The document names of a voucher list field (`avoirs_frais`, `entrees_especes`); invalid text is a French error."""
 	if not raw:
 		return []
 	try:
@@ -93,46 +139,47 @@ def _parse_credit_notes(raw, voucher: str | None = None) -> list[str]:
 		names = None
 	if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
 		frappe.throw(
-			_("Le champ « Avoirs de frais » du bon {0} n'est pas une liste valide.").format(
-				frappe.bold(voucher or "")
+			_("Le champ « {0} » du bon {1} n'est pas une liste valide.").format(
+				label, frappe.bold(voucher or "")
 			),
-			title=_("Avoirs de frais invalides"),
+			title=_("Liste invalide"),
 		)
 	return names
 
 
-def _credit_note_vouchers(dossier: str) -> dict[str, str]:
-	"""Credit note -> the submitted voucher of the Dossier that lists it."""
+def _covered_vouchers(dossier: str, fieldname: str) -> dict[str, str]:
+	"""Document -> the submitted voucher of the Dossier that lists it in `fieldname`."""
+	labels = {"avoirs_frais": _("Avoirs de frais"), "entrees_especes": _("Frais en espèces")}
 	covered: dict[str, str] = {}
 	for voucher in frappe.get_all(
 		"Landed Cost Voucher",
 		filters={"dossier_importation": dossier, "docstatus": 1},
-		fields=["name", "avoirs_frais"],
+		fields=["name", fieldname],
 		order_by="creation",
 	):
-		for note in _parse_credit_notes(voucher.avoirs_frais, voucher.name):
-			covered.setdefault(note, voucher.name)
+		for name in _parse_names(voucher.get(fieldname), voucher.name, labels[fieldname]):
+			covered.setdefault(name, voucher.name)
 	return covered
 
 
-def _covered_credit_notes(dossier: str) -> set[str]:
-	"""Credit notes listed by the submitted vouchers of the Dossier."""
-	return set(_credit_note_vouchers(dossier))
+def _covered_names(dossier: str, fieldname: str) -> set[str]:
+	"""Documents listed in `fieldname` by the submitted vouchers of the Dossier."""
+	return set(_covered_vouchers(dossier, fieldname))
 
 
 def _has_submitted_voucher(dossier: str) -> bool:
 	return bool(frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 1}))
 
 
-def refresh_costs(dossier: str, ignore_invoice: str | None = None) -> None:
-	"""Actual and posted amounts of the cost lines, from the submitted cost invoices.
+def refresh_costs(dossier: str, ignore_document: str | None = None) -> None:
+	"""Actual and posted amounts of the cost lines, from the submitted cost invoices and cash entries.
 
 	A cost type with an invoice but no line on the Dossier gets a line with the type's default
-	method. `couts_finalises` is set when a voucher is submitted and no cost invoice is left
-	unclaimed. The save sets `from_linked_document`, which skips the user guards on the item lines.
+	method. `couts_finalises` is set when a voucher is submitted and no cost invoice or cash entry is
+	left unclaimed. The save sets `from_linked_document`, which skips the user guards on the item lines.
 	"""
 	doc = frappe.get_doc("Dossier Importation", dossier)
-	cost_lines = _cost_lines(dossier, ignore_invoice)
+	cost_lines = _cost_lines(dossier, ignore_document)
 	actual: dict[str, float] = {}
 	posted: dict[str, float] = {}
 	for entry in cost_lines:
@@ -256,6 +303,36 @@ UNSUITABLE_EXPENSE_ACCOUNT_TYPES = (
 )
 
 
+def _check_expense_account(account_name: str | None, where: str) -> None:
+	"""The account of a cost is a real expense account, not tax, depreciation, round off or stock adjustment."""
+	account = (
+		frappe.get_cached_value("Account", account_name, ["account_type", "root_type"], as_dict=True)
+		if account_name
+		else None
+	)
+	if account and account.account_type == "Tax":
+		frappe.throw(
+			_(
+				"{0} : le compte {1} est un compte de taxe. La TVA à l'importation récupérable ne doit pas porter de type de frais : mettez-la sur une ligne sans type de frais."
+			).format(where, frappe.bold(account_name)),
+			title=_("Compte de taxe"),
+		)
+	if account and (
+		account.root_type != "Expense" or account.account_type in UNSUITABLE_EXPENSE_ACCOUNT_TYPES
+	):
+		frappe.throw(
+			_(
+				"{0} : le compte {1} ({2}, {3}) ne convient pas à un frais d'importation : choisissez un compte de charges."
+			).format(
+				where,
+				frappe.bold(account_name),
+				_(account.root_type or "-"),
+				account.account_type or "-",
+			),
+			title=_("Compte non autorisé"),
+		)
+
+
 def _check_cost_line(row) -> None:
 	"""A cost line is a service on an expense account, booked at once (the voucher spreads it)."""
 	item = (
@@ -270,32 +347,7 @@ def _check_cost_line(row) -> None:
 			).format(row.idx),
 			title=_("Article de service requis"),
 		)
-	account = (
-		frappe.get_cached_value("Account", row.expense_account, ["account_type", "root_type"], as_dict=True)
-		if row.get("expense_account")
-		else None
-	)
-	if account and account.account_type == "Tax":
-		frappe.throw(
-			_(
-				"Ligne {0} : le compte {1} est un compte de taxe. La TVA à l'importation récupérable ne doit pas porter de type de frais : mettez-la sur une ligne sans type de frais."
-			).format(row.idx, frappe.bold(row.expense_account)),
-			title=_("Compte de taxe"),
-		)
-	if account and (
-		account.root_type != "Expense" or account.account_type in UNSUITABLE_EXPENSE_ACCOUNT_TYPES
-	):
-		frappe.throw(
-			_(
-				"Ligne {0} : le compte {1} ({2}, {3}) ne convient pas à un frais d'importation : choisissez un compte de charges."
-			).format(
-				row.idx,
-				frappe.bold(row.expense_account),
-				_(account.root_type or "-"),
-				account.account_type or "-",
-			),
-			title=_("Compte non autorisé"),
-		)
+	_check_expense_account(row.get("expense_account"), _("Ligne {0}").format(row.idx))
 	if row.get("enable_deferred_expense"):
 		frappe.throw(
 			_("Ligne {0} : une ligne de frais d'importation ne peut pas être une charge différée.").format(
@@ -311,7 +363,7 @@ def invoice_before_cancel(doc, method=None) -> None:
 		return
 	if not any(row.get("type_frais_importation") for row in doc.get("items") or []):
 		return
-	voucher = _credit_note_vouchers(doc.dossier_importation).get(doc.name)
+	voucher = _covered_vouchers(doc.dossier_importation, "avoirs_frais").get(doc.name)
 	if voucher:
 		frappe.throw(
 			_("Cet avoir est pris en compte par le bon de coût d'achat {0} : annulez d'abord ce bon.").format(
@@ -346,7 +398,7 @@ def invoice_on_submit(doc, method=None) -> None:
 
 def invoice_on_cancel(doc, method=None) -> None:
 	if doc.get("dossier_importation") and any(r.get("type_frais_importation") for r in doc.items):
-		refresh_costs(doc.dossier_importation, ignore_invoice=doc.name)
+		refresh_costs(doc.dossier_importation, ignore_document=doc.name)
 
 
 def _charge_type_row(doc, type_frais: str):
@@ -387,18 +439,20 @@ def _stock_reception_rows(doc) -> list[dict]:
 
 
 def _group_entries(entries: list, precision: int) -> frappe._dict:
-	"""Entries rounded once, then grouped by cost type, by (type, account) and by invoice."""
-	grouped = frappe._dict(by_type={}, by_charge={}, by_invoice={}, credit_notes=[])
+	"""Entries rounded once, then grouped by cost type, by (type, account) and by invoice; cash entries listed."""
+	grouped = frappe._dict(by_type={}, by_charge={}, by_invoice={}, credit_notes=[], cash_entries=[])
 	for entry in entries:
 		amount = flt(entry.base_net_amount, precision)
 		grouped.by_type[entry.type_frais] = grouped.by_type.get(entry.type_frais, 0) + amount
 		charge = (entry.type_frais, entry.expense_account)
 		grouped.by_charge[charge] = grouped.by_charge.get(charge, 0) + amount
-		if entry.is_return:
-			if entry.invoice not in grouped.credit_notes:
-				grouped.credit_notes.append(entry.invoice)
+		if entry.kind == "cash":
+			grouped.cash_entries.append(entry.document)
+		elif entry.is_return:
+			if entry.document not in grouped.credit_notes:
+				grouped.credit_notes.append(entry.document)
 		else:
-			grouped.by_invoice[entry.invoice] = grouped.by_invoice.get(entry.invoice, 0) + amount
+			grouped.by_invoice[entry.document] = grouped.by_invoice.get(entry.document, 0) + amount
 	return grouped
 
 
@@ -428,26 +482,28 @@ def _split_by_type(doc, by_type: dict[str, float], rows: list[dict], precision: 
 
 
 def _voucher_plan(doc) -> frappe._dict:
-	"""What the voucher of this Dossier must contain, from its cost invoices not covered yet.
+	"""What the voucher of this Dossier must contain, from its cost invoices and cash entries not covered yet.
 
 	Returns `item_charges` (receipt item -> applicable charges), `charges` ((description, expense
-	account, amount) rows), `invoices` (invoice -> amount) and `credit_notes` (names). Pure read: it
+	account, amount) rows), `invoices` (invoice -> amount), `credit_notes` and `cash_entries` (names). Pure read: it
 	never counts a draft voucher, because only submitted vouchers claim an invoice or cover a credit
 	note.
 	"""
 	precision = frappe.get_precision("Landed Cost Item", "applicable_charges")
 	entries = _cost_lines(doc.name)
 	for entry in entries:
-		if not entry.posted and not entry.is_return and flt(entry.claimed) > 0:
+		if entry.kind == "invoice" and not entry.posted and not entry.is_return and flt(entry.claimed) > 0:
 			frappe.throw(
 				_(
 					"La facture {0} est déjà partiellement prise en compte par un autre bon de coût d'achat : finalisez-la à la main ou annulez ce bon."
-				).format(frappe.bold(entry.invoice)),
+				).format(frappe.bold(entry.document)),
 				title=_("Facture partiellement prise en compte"),
 			)
 	unclaimed = [entry for entry in entries if not entry.posted]
 	if not unclaimed:
-		frappe.throw(_("Aucune facture de frais à comptabiliser : toutes sont déjà prises en compte."))
+		frappe.throw(
+			_("Aucune facture de frais ou frais en espèces à comptabiliser : tout est déjà pris en compte.")
+		)
 	rows = _stock_reception_rows(doc)
 	grouped = _group_entries(unclaimed, precision)
 	items = _split_by_type(doc, grouped.by_type, rows, precision)
@@ -463,6 +519,7 @@ def _voucher_plan(doc) -> frappe._dict:
 		charges=charges,
 		invoices={name: flt(amount, precision) for name, amount in grouped.by_invoice.items()},
 		credit_notes=grouped.credit_notes,
+		cash_entries=sorted(grouped.cash_entries),
 	)
 
 
@@ -560,6 +617,7 @@ def create_voucher(dossier: str) -> str:
 	voucher.dossier_importation = doc.name
 	voucher.distribute_charges_based_on = "Distribute Manually"
 	voucher.avoirs_frais = json.dumps(sorted(plan.credit_notes)) if plan.credit_notes else ""
+	voucher.entrees_especes = json.dumps(plan.cash_entries) if plan.cash_entries else ""
 	cost_centers = dict(
 		frappe.get_all(
 			"Purchase Receipt Item",
@@ -624,12 +682,14 @@ def voucher_validate(doc, method=None) -> None:
 	invoices: dict[str, float] = {}
 	for row in doc.vendor_invoices:
 		invoices[row.vendor_invoice] = flt(invoices.get(row.vendor_invoice, 0) + flt(row.amount), precision)
-	credit_notes = sorted(_parse_credit_notes(doc.get("avoirs_frais"), doc.name))
+	credit_notes = sorted(_parse_names(doc.get("avoirs_frais"), doc.name, _("Avoirs de frais")))
+	cash_entries = sorted(_parse_names(doc.get("entrees_especes"), doc.name, _("Frais en espèces")))
 	if (
 		items != plan.item_charges
 		or charges != sorted(plan.charges)
 		or invoices != plan.invoices
 		or credit_notes != sorted(plan.credit_notes)
+		or cash_entries != plan.cash_entries
 	):
 		frappe.throw(
 			_(
@@ -673,3 +733,125 @@ def voucher_on_submit(doc, method=None) -> None:
 
 def voucher_on_cancel(doc, method=None) -> None:
 	_refresh_after_voucher(doc)
+
+
+def create_cash_cost(
+	dossier: str,
+	type_frais: str,
+	amount: float,
+	description: str,
+	justificatif: str,
+	posting_date: str | None = None,
+	expense_account: str | None = None,
+) -> str:
+	"""Record a real cost paid in cash, with no invoice, as a submitted Cash Entry of the Dossier.
+
+	The Journal Entry is made with the user's own permissions: none is bypassed here.
+	"""
+	doc = frappe.get_doc("Dossier Importation", dossier)
+	doc.check_permission("write")
+	_check_dossier_open(doc.name)
+	amount = flt(amount, frappe.get_precision("Journal Entry Account", "debit_in_account_currency"))
+	if amount <= 0:
+		frappe.throw(_("Le montant du frais doit être supérieur à zéro."))
+	if not (description or "").strip():
+		frappe.throw(_("Une description est nécessaire : qui a été payé, et pour quoi."))
+	if not justificatif:
+		frappe.throw(_("Joignez un justificatif : un reçu ou un bon de caisse signé."))
+	cash = frappe.get_cached_value("Company", doc.company, "default_cash_account")
+	expense = (
+		expense_account
+		or frappe.db.get_value(
+			"Account",
+			{"company": doc.company, "account_type": "Expenses Included In Valuation", "is_group": 0},
+		)
+		or frappe.get_cached_value("Company", doc.company, "default_expense_account")
+	)
+	if not cash or not expense:
+		frappe.throw(_("La société doit avoir un compte de caisse et un compte de charges par défaut."))
+	_check_expense_account(expense, _("Frais en espèces"))
+	cost_center = frappe.get_cached_value("Company", doc.company, "cost_center")
+	entry = frappe.get_doc(
+		{
+			"doctype": "Journal Entry",
+			"voucher_type": "Cash Entry",
+			"company": doc.company,
+			"posting_date": posting_date or frappe.utils.nowdate(),
+			"user_remark": description.strip(),
+			"dossier_importation": dossier,
+			"type_frais_importation": type_frais,
+			"justificatif": justificatif,
+			"accounts": [
+				{"account": expense, "debit_in_account_currency": amount, "cost_center": cost_center},
+				{"account": cash, "credit_in_account_currency": amount, "cost_center": cost_center},
+			],
+		}
+	)
+	entry.insert()
+	entry.submit()
+	return entry.name
+
+
+def cash_entry_validate(doc, method=None) -> None:
+	"""A Journal Entry with a cost type is a cash cost of a Dossier: it must follow the rules."""
+	if not doc.get("type_frais_importation"):
+		return
+	if doc.voucher_type != "Cash Entry":
+		frappe.throw(
+			_("Un frais en espèces est une écriture de type Écriture de caisse."),
+			title=_("Type d'écriture"),
+		)
+	if not doc.get("dossier_importation"):
+		frappe.throw(_("Un frais en espèces demande un dossier d'importation."), title=_("Dossier manquant"))
+	company = frappe.db.get_value("Dossier Importation", doc.dossier_importation, "company")
+	if company is None:
+		frappe.throw(
+			_("Le dossier d'importation {0} n'existe pas.").format(frappe.bold(doc.dossier_importation)),
+			title=_("Dossier introuvable"),
+		)
+	if company != doc.company:
+		frappe.throw(_("Le dossier appartient à une autre société."), title=_("Société différente"))
+	_check_dossier_open(doc.dossier_importation)
+	if not doc.get("justificatif"):
+		frappe.throw(_("Joignez un justificatif : un reçu ou un bon de caisse signé."))
+	if not (doc.get("user_remark") or "").strip():
+		frappe.throw(_("Une description est nécessaire : qui a été payé, et pour quoi."))
+	debits = [row for row in doc.accounts if flt(row.debit) > 0]
+	if len(debits) != 1:
+		frappe.throw(_("Un frais en espèces a une seule ligne au débit : le compte de charge."))
+	_check_expense_account(debits[0].account, _("Ligne {0}").format(debits[0].idx))
+	for row in doc.accounts:
+		if flt(row.credit) > 0 and frappe.get_cached_value("Account", row.account, "account_type") not in (
+			"Cash",
+			"Bank",
+		):
+			frappe.throw(
+				_("Ligne {0} : le compte {1} n'est pas un compte de caisse ou de banque.").format(
+					row.idx, frappe.bold(row.account)
+				),
+				title=_("Compte de caisse requis"),
+			)
+
+
+def cash_entry_before_cancel(doc, method=None) -> None:
+	"""A cash entry a submitted voucher covers stays: its amount is already in the stock value."""
+	if not (doc.get("dossier_importation") and doc.get("type_frais_importation")):
+		return
+	voucher = _covered_vouchers(doc.dossier_importation, "entrees_especes").get(doc.name)
+	if voucher:
+		frappe.throw(
+			_(
+				"Ce frais en espèces est pris en compte par le bon de coût d'achat {0} : annulez d'abord ce bon."
+			).format(frappe.bold(voucher)),
+			title=_("Frais pris en compte"),
+		)
+
+
+def cash_entry_on_submit(doc, method=None) -> None:
+	if doc.get("dossier_importation") and doc.get("type_frais_importation"):
+		refresh_costs(doc.dossier_importation)
+
+
+def cash_entry_on_cancel(doc, method=None) -> None:
+	if doc.get("dossier_importation") and doc.get("type_frais_importation"):
+		refresh_costs(doc.dossier_importation, ignore_document=doc.name)
