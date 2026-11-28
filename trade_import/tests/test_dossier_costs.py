@@ -1310,12 +1310,30 @@ class TestVoucherLedger(CostTestCase):
 		self.assert_item_values(dossier, {2700: (150, 2850)})
 
 	def test_a_cash_cost_is_split_by_weight_over_two_items(self):
+		"""100 units (2700, 100 kg) and 60 units (594, 120 kg typed from the packing list).
+
+		The method of "Transport local" is by weight: 220 gives 100 and 120. By quantity it would
+		give 137.50 and 82.50, by value 180.33 and 39.67.
+		"""
 		self.set_perpetual(True)
-		dossier = self.two_item_dossier()  # 2700 and 990, 100 kg each
+		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 1, "weight_uom": "Kg"})
+		dossier = self.dossier()
+		a = self.order(qty=100, price=2.5)
+		b = self.order(supplier="_Test DI Supplier B", currency="USD", rate=9.9, qty=60, price=1.0)
+		api.add_order_lines(dossier.name, [a.items[0].name])
+		api.add_order_lines(dossier.name, [b.items[0].name])
+		dossier.reload()
+		dossier.articles[1].poids_kg = 120
+		dossier.save()
+		for name in api.create_receipts(dossier.name):
+			frappe.get_doc("Purchase Receipt", name).submit()
+		dossier.reload()
+		cash_account = frappe.get_cached_value("Company", self.company, "default_cash_account")
+		cash_before = self.balance(cash_account)
 		costs.create_cash_cost(
 			dossier.name,
 			"Transport local",
-			200,
+			220,
 			"Manutention au port, bon n° 12",
 			self.receipt(),
 			expense_account=self.cost_account,
@@ -1324,9 +1342,21 @@ class TestVoucherLedger(CostTestCase):
 		voucher.submit()
 		dossier.reload()
 		self.assertEqual(self.balance(self.cost_account), 0)
-		self.assertEqual(self.balance(self.account("Stock")), 3690 + 200)
-		self.assertEqual(self.stock_value(dossier), 3690 + 200)
-		self.assert_item_values(dossier, {2700: (100, 2800), 990: (100, 1090)})
+		self.assertEqual(self.balance(cash_account) - cash_before, -220)
+		self.assertEqual(self.balance(self.account("Stock")), 3294 + 220)
+		receipts = list({row.purchase_receipt for row in dossier.receptions})
+		stock_debit = frappe.get_all(
+			"GL Entry",
+			filters={
+				"account": self.account("Stock"),
+				"voucher_no": ("in", receipts),
+				"is_cancelled": 0,
+			},
+			fields=["debit"],
+		)
+		self.assertEqual(flt(sum(r.debit for r in stock_debit), 2), 3294 + 220)
+		self.assertEqual(self.stock_value(dossier), 3294 + 220)
+		self.assert_item_values(dossier, {2700: (100, 2800), 594: (120, 714)})
 
 
 class TestCashCosts(CostTestCase):
@@ -1503,14 +1533,28 @@ class TestCashCosts(CostTestCase):
 			self.hand_made_entry(dossier, rows=rows).insert()
 
 	def test_a_row_must_have_exactly_one_side(self):
+		# ERPNext refuses a two-sided or an empty row before our hook runs on a saved entry:
+		# the hook is called directly to pin our own message
 		dossier = self.weighted_dossier()
-		rows = self.rows()
-		rows[1]["debit_in_account_currency"] = 10
-		rows[1]["debit"] = 10
-		rows[1]["credit_in_account_currency"] = 50
-		rows[1]["credit"] = 50
-		with self.assertRaises(frappe.ValidationError):
-			self.hand_made_entry(dossier, rows=rows).insert()
+		both = self.rows()
+		both[1].update(debit_in_account_currency=10, debit=10)
+		with self.assertRaisesRegex(frappe.ValidationError, "au débit ou au crédit"):
+			costs.cash_entry_validate(self.hand_made_entry(dossier, rows=both))
+		empty = self.rows()
+		empty.append({**empty[1], "credit_in_account_currency": 0, "credit": 0})
+		with self.assertRaisesRegex(frappe.ValidationError, "ni aucun"):
+			costs.cash_entry_validate(self.hand_made_entry(dossier, rows=empty))
+
+	def test_erpnext_refuses_a_two_sided_or_an_empty_row_first(self):
+		dossier = self.weighted_dossier()
+		both = self.rows()
+		both[1].update(debit_in_account_currency=10, debit=10)
+		with self.assertRaisesRegex(frappe.ValidationError, "credit and debit same account"):
+			self.hand_made_entry(dossier, rows=both).insert()
+		empty = self.rows()
+		empty.append({**empty[1], "credit_in_account_currency": 0, "credit": 0})
+		with self.assertRaisesRegex(frappe.ValidationError, "cannot be zero"):
+			self.hand_made_entry(dossier, rows=empty).insert()
 
 	def test_a_receipt_must_be_an_uploaded_file(self):
 		dossier = self.weighted_dossier()
@@ -1617,6 +1661,19 @@ class TestCashCosts(CostTestCase):
 		dossier.reload()
 		self.assertEqual(flt(dossier.frais[0].montant_reel), 0)
 
+	def test_a_late_cash_cost_reopens_a_finalised_dossier_and_gets_its_own_voucher(self):
+		dossier = self.weighted_dossier()
+		self.cash(dossier, "Transport local", 150)
+		frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name)).submit()
+		dossier.reload()
+		self.assertEqual(dossier.status, "Coûts finalisés")
+		late = self.cash(dossier, "Autre", 20, "Frais de manutention supplémentaires, reçu n° 13")
+		dossier.reload()
+		self.assertEqual(dossier.status, "Réceptionné")  # like a late invoice
+		second = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(flt(second.total_taxes_and_charges), 20)
+		self.assertEqual(json.loads(second.entrees_especes), [late])
+
 	def test_a_covered_cash_entry_cannot_be_cancelled_before_its_voucher(self):
 		dossier = self.weighted_dossier()
 		name = self.cash(dossier, "Transport local", 150)
@@ -1628,6 +1685,23 @@ class TestCashCosts(CostTestCase):
 		frappe.get_doc("Journal Entry", name).cancel()
 		dossier.reload()
 		self.assertEqual(flt(dossier.frais[0].montant_reel), 0)
+
+	def test_a_submitted_cash_entry_is_not_validated_again(self):
+		dossier = self.weighted_dossier()
+		receipt = self.receipt()
+		entry = frappe.get_doc("Journal Entry", self.cash(dossier, justificatif=receipt))
+		# the type is switched off, the receipt is gone and the Dossier is closed afterwards
+		frappe.db.set_value("Type Frais Importation", "Transport local", "autorise_especes", 0)
+		frappe.db.set_value("Dossier Importation", dossier.name, "status", "Clôturé")
+		for file in frappe.get_all("File", filters={"file_url": receipt}, pluck="name"):
+			frappe.delete_doc("File", file, force=True, ignore_permissions=True)
+		entry = frappe.get_doc("Journal Entry", entry.name)
+		entry.run_method("validate")  # what an after-submit save may trigger
+		entry.pay_to_recd_from = "Porteur du port"
+		entry.save()
+		self.assertEqual(
+			frappe.db.get_value("Journal Entry", entry.name, "pay_to_recd_from"), "Porteur du port"
+		)
 
 	def test_the_dossier_of_a_submitted_cash_entry_cannot_change(self):
 		dossier = self.weighted_dossier()
@@ -1664,12 +1738,16 @@ class TestCashCosts(CostTestCase):
 		voucher.entrees_especes = "[]"
 		with self.assertRaisesRegex(frappe.ValidationError, "ne peut pas être modifié"):
 			voucher.save()
+		# a true swap: `first` is covered by a submitted voucher, so the plan of the draft is exactly [other]
+		voucher.delete()
+		covering = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		covering.submit()
 		other = self.cash(dossier, "Transport local", 150)
-		voucher = frappe.get_doc("Landed Cost Voucher", voucher.name)
-		voucher.entrees_especes = json.dumps([other])
+		draft = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual(json.loads(draft.entrees_especes), [other])
+		draft.entrees_especes = json.dumps([first])
 		with self.assertRaisesRegex(frappe.ValidationError, "ne peut pas être modifié"):
-			voucher.save()
-		self.assertNotEqual(first, other)
+			draft.save()
 
 	def test_the_api_wrapper_records_the_cash_cost_and_returns_the_entry(self):
 		dossier = self.weighted_dossier()

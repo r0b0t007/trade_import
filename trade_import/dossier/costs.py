@@ -826,7 +826,14 @@ def create_cash_cost(
 
 
 def cash_entry_validate(doc, method=None) -> None:
-	"""A Journal Entry with a cost type is a cash cost of a Dossier: it must follow the rules."""
+	"""A Journal Entry with a cost type is a cash cost of a Dossier: it must follow the rules.
+
+	Checked when it is saved or submitted. An entry already submitted is not checked again (its
+	Dossier may be closed, its cost type switched off or its receipt deleted since); its cost
+	fields stay locked by `allow_on_submit = 0`.
+	"""
+	if doc.docstatus == 1 and doc.get("_action") != "submit":
+		return
 	reversed_entry = doc.get("reversal_of")
 	if reversed_entry and frappe.db.get_value("Journal Entry", reversed_entry, "type_frais_importation"):
 		# ERPNext's reverse button copies no custom field: the cost would stay in the stock
