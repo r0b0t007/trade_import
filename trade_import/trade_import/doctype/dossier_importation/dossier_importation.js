@@ -322,12 +322,15 @@ function open_split_dialog(frm, rows) {
 					dialog.fields_dict.parts.grid.refresh();
 					const manual = line.methode === "Montant manuel";
 					dialog.set_df_property("cible", "hidden", manual ? 0 : 1);
+					// A Table's label is not redrawn by set_df_property: the hint goes under the Select.
 					dialog.set_df_property(
-						"parts",
-						"label",
+						"frais",
+						"description",
 						manual
-							? __("Parts par ligne reçue (montants)")
-							: __("Parts par ligne reçue (en %)")
+							? __(
+									"Saisissez un montant par ligne : le total doit égaler le montant à répartir."
+							  )
+							: __("Saisissez un pourcentage par ligne : le total doit faire 100.")
 					);
 					dialog.set_value("cible", to_post(line));
 				},
