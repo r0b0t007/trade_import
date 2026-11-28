@@ -427,10 +427,12 @@ function open_split_dialog(frm, rows) {
 					return;
 				}
 				if (total !== target) {
+					// The amounts are in the company currency, as the voucher posts them.
+					const currency = frappe.get_doc(":Company", frm.doc.company)?.default_currency;
 					frappe.msgprint(
 						__("Les montants doivent totaliser {0} (actuellement {1}).", [
-							format_currency(target),
-							format_currency(total),
+							format_currency(target, currency),
+							format_currency(total, currency),
 						])
 					);
 					return;

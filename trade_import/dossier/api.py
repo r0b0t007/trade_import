@@ -206,6 +206,7 @@ def close_dossier(dossier: str) -> None:
 		("Purchase Receipt", {"dossier_importation": dossier, "docstatus": 0}),
 		("Purchase Invoice", {"dossier_importation": dossier, "docstatus": 0}),
 		("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 0}),
+		("Journal Entry", {"dossier_importation": dossier, "docstatus": 0}),
 	]
 	if doc.status != rules.STATUS_FINALISED or any(frappe.db.exists(dt, filters) for dt, filters in drafts):
 		frappe.throw(

@@ -340,6 +340,22 @@ class TestCostInvoices(CostTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "n'existe pas"):
 			costs.invoice_validate(invoice)
 
+	def test_an_invoice_whose_cost_lines_total_zero_or_less_is_refused(self):
+		"""ERPNext refuses a negative rate or grand total by default; a zero total, or negative cost lines
+		under a positive grand total once negative rates are allowed, would be "posted" with no claim."""
+		dossier = self.received_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "total des lignes de frais"):
+			self.cost_invoice(dossier, ("Assurance", 0))
+		previous = frappe.db.get_single_value("Buying Settings", "allow_negative_rates_for_items")
+		frappe.db.set_single_value("Buying Settings", "allow_negative_rates_for_items", 1)  # no commit
+		frappe.clear_document_cache("Buying Settings", "Buying Settings")
+		self.addCleanup(frappe.clear_document_cache, "Buying Settings", "Buying Settings")
+		self.addCleanup(
+			frappe.db.set_single_value, "Buying Settings", "allow_negative_rates_for_items", previous
+		)
+		with self.assertRaisesRegex(frappe.ValidationError, "total des lignes de frais"):
+			self.cost_invoice(dossier, ("Assurance", -30), (None, 100))  # grand total 70, cost lines -30
+
 
 class TestPostedAndFinalised(CostTestCase):
 	def claim(self, invoice, amount):
@@ -1132,6 +1148,31 @@ class TestVoucherGuards(CostTestCase):
 		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
 		voucher.avoirs_frais = "{pas du json"
 		with self.assertRaisesRegex(frappe.ValidationError, "liste valide"):
+			voucher.save()
+
+	def test_the_expense_account_of_a_submitted_cost_line_cannot_change(self):
+		dossier = self.weighted_dossier()
+		other = self.make_account("_Test DI Other Cost")
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		invoice.items[0].expense_account = other
+		with self.assertRaisesRegex(frappe.ValidationError, "compte de charges d'une ligne de frais validée"):
+			invoice.save()
+		invoice.reload()
+		credit = self.credit_note(invoice, 0.25)
+		credit.items[0].expense_account = other
+		with self.assertRaisesRegex(frappe.ValidationError, "compte de charges d'une ligne de frais validée"):
+			credit.save()
+
+	def test_a_draft_whose_charges_are_not_in_company_currency_is_refused(self):
+		dossier = self.weighted_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400), ("Droits de douane", 200))
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		rows = {row.description: row for row in voucher.taxes}
+		# the amounts and the total (200 + 400 = 600) stay, only the exchange rates differ
+		for description, rate in (("Fret international", 0.5), ("Droits de douane", 2)):
+			rows[description].account_currency = "EUR"
+			rows[description].exchange_rate = rate
+		with self.assertRaisesRegex(frappe.ValidationError, "ne peut pas être modifié"):
 			voucher.save()
 
 
@@ -1959,3 +2000,53 @@ class TestCashCosts(CostTestCase):
 				api.add_cash_cost(dossier.name, "Autre", 30, "Frais de dossier documentés", receipt)
 		finally:
 			frappe.set_user(admin)
+
+	def test_closing_is_refused_while_a_cash_entry_is_in_draft(self):
+		dossier = self.weighted_dossier()
+		self.cash(dossier)
+		frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name)).submit()
+		draft = self.hand_made_entry(dossier).insert()
+		with self.assertRaisesRegex(frappe.ValidationError, "brouillon"):
+			api.close_dossier(dossier.name)
+		draft.delete()
+		api.close_dossier(dossier.name)
+		self.assertEqual(frappe.db.get_value("Dossier Importation", dossier.name, "status"), "Clôturé")
+
+	def attachments(self, file_url):
+		return [
+			(f.attached_to_doctype, f.attached_to_name, f.attached_to_field)
+			for f in frappe.get_all(
+				"File",
+				filters={"file_url": file_url},
+				fields=["attached_to_doctype", "attached_to_name", "attached_to_field"],
+			)
+		]
+
+	# Frappe attaches the file of an Attach field on save (frappe.core.doctype.file.utils.
+	# attach_files_to_document): these tests pin that the receipt ends up attached to its entry.
+	def test_the_receipt_file_is_attached_to_the_cash_entry(self):
+		dossier = self.weighted_dossier()
+		receipt = self.receipt("reçu du frais en espèces")
+		name = self.cash(dossier, justificatif=receipt)
+		self.assertEqual(self.attachments(receipt), [("Journal Entry", name, "justificatif")])
+
+	def test_a_hand_made_entry_gets_its_receipt_attached_on_submit(self):
+		dossier = self.weighted_dossier()
+		receipt = self.receipt("reçu d'une écriture faite à la main")
+		entry = self.hand_made_entry(dossier, justificatif=receipt).insert()
+		entry.submit()
+		self.assertEqual(self.attachments(receipt), [("Journal Entry", entry.name, "justificatif")])
+
+	def test_a_receipt_attached_to_another_document_stays_there(self):
+		dossier = self.weighted_dossier()
+		receipt = self.receipt("reçu joint au dossier")
+		frappe.db.set_value(
+			"File",
+			{"file_url": receipt},
+			{"attached_to_doctype": "Dossier Importation", "attached_to_name": dossier.name},
+		)
+		name = self.cash(dossier, justificatif=receipt)
+		self.assertEqual(
+			sorted(self.attachments(receipt), key=lambda a: a[0]),
+			[("Dossier Importation", dossier.name, None), ("Journal Entry", name, "justificatif")],
+		)  # Frappe gives the entry its own File record for the same file

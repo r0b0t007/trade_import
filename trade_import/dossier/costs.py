@@ -105,8 +105,9 @@ def _invoice_lines(dossier: str, ignore_document: str | None = None) -> list[fra
 			# voucher of the Dossier lists it in `avoirs_frais`
 			entry.posted = entry.document in covered
 		else:
-			# posted: the invoice's claimed amount covers all its cost lines
-			entry.posted = flt(entry.claimed, precision) >= entry.invoice_total
+			# posted: the invoice's cost lines total above zero and its claimed amount covers them
+			# (a total of zero or below is refused at save, see `_check_invoice_total`)
+			entry.posted = entry.invoice_total > 0 and flt(entry.claimed, precision) >= entry.invoice_total
 	return entries
 
 
@@ -271,6 +272,28 @@ def invoice_validate(doc, method=None) -> None:
 			_check_cost_line(row)
 	if returned_lines is not None:
 		_check_returned_lines(doc, returned_lines)
+	elif not doc.get("is_return"):
+		_check_invoice_total(doc)
+
+
+def _check_invoice_total(doc) -> None:
+	"""The cost lines of an invoice that is not a credit note add up to more than zero.
+
+	ERPNext claims a voucher amount only up to an invoice's total, so a total of zero or below could
+	never be claimed; a cost taken back is a credit note on the invoice it reduces.
+	"""
+	precision = frappe.get_precision("Purchase Invoice Item", "base_net_amount")
+	total = flt(
+		sum(flt(row.base_net_amount) for row in doc.get("items") or [] if row.get("type_frais_importation")),
+		precision,
+	)
+	if total <= 0:
+		frappe.throw(
+			_(
+				"Le total des lignes de frais d'une facture doit être supérieur à zéro : un frais repris se fait par un avoir sur la facture qu'il réduit."
+			),
+			title=_("Total des frais"),
+		)
 
 
 def _returned_cost_lines(doc) -> dict | None:
@@ -399,21 +422,32 @@ def invoice_before_cancel(doc, method=None) -> None:
 
 
 def invoice_before_update_after_submit(doc, method=None) -> None:
-	"""A validated cost invoice stays on its Dossier: its amounts are in that Dossier's vouchers."""
+	"""A validated cost invoice stays on its Dossier and each cost line on its expense account.
+
+	Its amounts are in that Dossier's vouchers, which credit each cost on its own account. ERPNext
+	lets the expense account of a submitted line change and reposts the invoice: the cost would move
+	to another account while the voucher's credit and the stock stay put. Invoices and credit notes
+	alike.
+	"""
 	if not any(row.get("type_frais_importation") for row in doc.get("items") or []):
 		return
-	before = doc.get_doc_before_save()
-	if before:
-		previous = before.get("dossier_importation")
-	else:
-		previous = frappe.db.get_value("Purchase Invoice", doc.name, "dossier_importation")
-	if (previous or None) != (doc.get("dossier_importation") or None):
+	before = doc.get_doc_before_save() or frappe.get_doc("Purchase Invoice", doc.name)
+	if (before.get("dossier_importation") or None) != (doc.get("dossier_importation") or None):
 		frappe.throw(
 			_(
 				"Le dossier d'une facture de frais validée ne peut pas être changé : annulez-la et modifiez-la."
 			),
 			title=_("Dossier verrouillé"),
 		)
+	accounts = {row.name: row.expense_account for row in before.get("items") or []}
+	for row in doc.get("items") or []:
+		if row.get("type_frais_importation") and row.expense_account != accounts.get(row.name):
+			frappe.throw(
+				_(
+					"Ligne {0} : le compte de charges d'une ligne de frais validée ne peut pas être changé : annulez la facture et modifiez-la."
+				).format(row.idx),
+				title=_("Compte verrouillé"),
+			)
 
 
 def invoice_on_submit(doc, method=None) -> None:
@@ -625,8 +659,12 @@ def _check_dossier_open(dossier: str) -> None:
 
 
 def create_voucher(dossier: str) -> str:
-	"""A draft Landed Cost Voucher for the cost invoices not claimed yet, split on the received items."""
-	doc = frappe.get_doc("Dossier Importation", dossier)
+	"""A draft Landed Cost Voucher for the cost invoices not claimed yet, split on the received items.
+
+	The Dossier row is locked for the transaction (as in `voucher_validate`): two vouchers made or
+	submitted at the same moment cannot both take the same cost.
+	"""
+	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
 	doc.check_permission("write")
 	_check_dossier_open(doc.name)
 	if frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 0}):
@@ -656,6 +694,7 @@ def create_voucher(dossier: str) -> str:
 		)
 	)
 	rows = [row for row in doc.receptions if row.purchase_receipt_item in plan.item_charges]
+	rate_precision = frappe.get_precision("Landed Cost Item", "rate")
 	for receipt in sorted({row.purchase_receipt for row in rows}):
 		voucher.append(
 			"purchase_receipts",
@@ -667,7 +706,7 @@ def create_voucher(dossier: str) -> str:
 			{
 				"item_code": row.item_code,
 				"qty": row.qty,
-				"rate": flt(row.base_net_amount) / flt(row.qty) if flt(row.qty) else 0,
+				"rate": flt(flt(row.base_net_amount) / flt(row.qty), rate_precision) if flt(row.qty) else 0,
 				"amount": row.base_net_amount,
 				"receipt_document_type": "Purchase Receipt",
 				"receipt_document": row.purchase_receipt,
@@ -695,13 +734,25 @@ def create_voucher(dossier: str) -> str:
 
 
 def voucher_validate(doc, method=None) -> None:
-	"""A voucher made by a Dossier is the plan of that Dossier, nothing else, at save and at submit."""
+	"""A voucher made by a Dossier is the plan of that Dossier, nothing else, at save and at submit.
+
+	The Dossier row is locked first, so two vouchers submitted at the same moment cannot both cover
+	the same invoice, cash entry or credit note: the second one sees the first and no longer matches
+	the plan. Every charge row is in company currency (exchange rate 1, base amount = amount), as
+	`create_voucher` makes it.
+	"""
 	if not doc.get("dossier_importation") or doc.docstatus > 1:
 		return
-	_check_dossier_open(doc.dossier_importation)
-	dossier = frappe.get_doc("Dossier Importation", doc.dossier_importation)
+	dossier = frappe.get_doc("Dossier Importation", doc.dossier_importation, for_update=True)
+	_check_dossier_open(dossier.name)
 	plan = _voucher_plan(dossier)
 	precision = frappe.get_precision("Landed Cost Item", "applicable_charges")
+	tax_precision = frappe.get_precision("Landed Cost Taxes and Charges", "base_amount")
+	in_company_currency = all(
+		flt(row.exchange_rate) in (0, 1)
+		and flt(row.base_amount, tax_precision) == flt(row.amount, tax_precision)
+		for row in doc.taxes
+	)
 	items: dict[str, float] = {}
 	for row in doc.items:
 		items[row.purchase_receipt_item] = flt(
@@ -714,7 +765,8 @@ def voucher_validate(doc, method=None) -> None:
 	credit_notes = sorted(_parse_names(doc.get("avoirs_frais"), doc.name, _("Avoirs de frais")))
 	cash_entries = sorted(_parse_names(doc.get("entrees_especes"), doc.name, _("Frais en espèces")))
 	if (
-		items != plan.item_charges
+		not in_company_currency
+		or items != plan.item_charges
 		or charges != sorted(plan.charges)
 		or invoices != plan.invoices
 		or credit_notes != sorted(plan.credit_notes)
