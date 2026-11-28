@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- `trade_import` is a **generic app**: it never imports, names or depends on `marone_custom`, `morocco_localization` or `hrms`; no client name or value anywhere.
+- `trade_import` is a **generic app**: it never imports, names or depends on the tenant app, `morocco_localization` or `hrms`; no client name or value anywhere.
 - **No core edits.** Use Custom Fields (fixtures), `doc_events` and new DocTypes only.
 - **Every UI customization is exported to this app's fixtures.**
 - **User-facing text in French**, wrapped in `_()` in Python and `__()` in JavaScript.
@@ -18,11 +18,11 @@
 - **No dependency on the CGNC chart or the accountant** (parked): works on the Standard chart.
 - **Python formatting:** tabs, line length as `ruff format` sets it (a hook runs it after each edit). Run `pre-commit run --all-files` in `apps/trade_import` before each commit.
 - **Commits:** reference `CHW-106`; end the message with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`; never put the text of a forced-flag option in a message.
-- **Test data is fictional.** `marone.localhost` holds real imported data: tests there must roll back (every test class here does), and nothing is created outside tests.
+- **Test data is fictional.** Tests on the tenant site must roll back (every test class here does), and nothing is created outside tests.
 
 ## Commands used in this plan
 
-Run from `C:\Users\Chouchou\Desktop\Ahmed\Code Projects\MaroneERP` in Git Bash. `SITE` is `generic.localhost` or `marone.localhost`.
+Run from the project root in Git Bash. `SITE` is `generic.localhost` or `TENANT_SITE`, the tenant site.
 
 ```bash
 export MSYS_NO_PATHCONV=1
@@ -129,7 +129,7 @@ Modify `apps/trade_import/trade_import/hooks.py`: after the line `required_apps 
 # Fixtures
 # --------
 # Every Desk customization of this app. Export with:
-#   bench --site marone.localhost export-fixtures --app trade_import
+#   bench --site TENANT_SITE export-fixtures --app trade_import
 fixtures = [
 	{
 		"dt": "Custom Field",
@@ -391,7 +391,7 @@ $BENCH 'cd frappe-bench && bench --site generic.localhost migrate'
 $BENCH 'cd frappe-bench && bench --site generic.localhost run-tests --module trade_import.tests.test_dossier_importation'
 ```
 Expected: migrate finishes without error; 4 tests pass (2 from Task 1, 2 from Task 2).
-Then `bench --site marone.localhost migrate` and the same test module on `marone.localhost`. Expected: 4 tests pass.
+Then `bench --site TENANT_SITE migrate` and the same test module on the tenant site. Expected: 4 tests pass.
 
 - [ ] **Step 6: Commit** (Tasks 1 and 2 together)
 
@@ -1504,7 +1504,7 @@ Then open `http://generic.localhost:8000/app/dossier-importation` (Administrator
 2. "Actions → Récupérer les commandes" lists open lines (create a purchase order first if the site has none), and "Ajouter" fills the Articles table and the totals.
 3. "Créer la réception" appears while quantities are open and creates a draft receipt; submitting it flips the status to "Réceptionné".
 4. The list shows a coloured status; the Dossier's connections panel counts the order and receipt.
-Expected: all four hold. Delete the test records afterwards (generic.localhost holds no real data).
+Expected: all four hold. Delete the test records afterwards.
 
 - [ ] **Step 4: Commit**
 
@@ -1525,19 +1525,19 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 - [ ] **Step 1: Full test runs**
 
 ```bash
-$BENCH 'cd frappe-bench && for s in generic.localhost marone.localhost; do bench --site $s migrate && bench --site $s run-tests --app trade_import 2>&1 | grep -E "^(OK|Ran|FAILED)"; done'
+$BENCH 'cd frappe-bench && for s in generic.localhost TENANT_SITE; do bench --site $s migrate && bench --site $s run-tests --app trade_import 2>&1 | grep -E "^(OK|Ran|FAILED)"; done'
 ```
-Expected: `OK` on both sites; the whole `trade_import` suite (54 earlier tests plus 35 new ones). Then check that no test records remain on `marone.localhost`:
+Expected: `OK` on both sites; the whole `trade_import` suite (54 earlier tests plus 35 new ones). Then check that no test records remain on the tenant site:
 
 ```bash
-$BENCH 'cd frappe-bench && bench --site marone.localhost mariadb -e "select count(*) from \`tabDossier Importation\`; select count(*) from tabSupplier where name like \"_Test DI%%\""'
+$BENCH 'cd frappe-bench && bench --site TENANT_SITE mariadb -e "select count(*) from \`tabDossier Importation\`; select count(*) from tabSupplier where name like \"_Test DI%%\""'
 ```
 Expected: `0` and `0`.
 
 - [ ] **Step 2: Fixtures round trip**
 
 ```bash
-$BENCH 'cd frappe-bench && bench --site marone.localhost export-fixtures --app trade_import'
+$BENCH 'cd frappe-bench && bench --site TENANT_SITE export-fixtures --app trade_import'
 cd apps/trade_import && git status --short
 ```
 Expected: `trade_import/fixtures/custom_field.json` may be reformatted by Frappe; if so, read the diff (it must hold the same five fields) and keep the exported version. Nothing else changes.
@@ -1573,7 +1573,7 @@ git push -u origin chw-106-dossier-importation
 gh pr create --repo r0b0t007/trade_import --base main --title "CHW-106: Dossier Importation, item lines and receipts" --body-file <description file>
 ```
 
-The description lists: what changed (the two DocTypes, the Custom Fields, the flows, the statuses), what was verified (test counts on both sites, the manual desk check of Task 7, no leftovers on `marone.localhost`), what is not verified (CI on this branch, a fresh-site install), and what comes next (PR 2: costs and the landed cost voucher; PR 3: pricing, reports, role). End it with `🤖 Generated with [Claude Code](https://claude.com/claude-code)`. Wait for green CI before merging.
+The description lists: what changed (the two DocTypes, the Custom Fields, the flows, the statuses), what was verified (test counts on both sites, the manual desk check of Task 7, no leftovers on the tenant site), what is not verified (CI on this branch, a fresh-site install), and what comes next (PR 2: costs and the landed cost voucher; PR 3: pricing, reports, role). End it with `🤖 Generated with [Claude Code](https://claude.com/claude-code)`. Wait for green CI before merging.
 
 ---
 

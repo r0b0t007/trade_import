@@ -254,7 +254,7 @@ All with fictional data, on a test company with the Standard chart and perpetual
 - closing refused while a document is still a draft;
 - the price suggestion, and the price list update for the ticked rows only.
 
-**Sites:** `generic.localhost`, `marone.localhost` and CI. Reviews: `frappe-reviewer` and `accounting-checker`, since this touches stock valuation.
+**Sites:** `generic.localhost`, the tenant site and CI. Reviews: `frappe-reviewer` and `accounting-checker`, since this touches stock valuation.
 
 ## Built in PR 2
 
