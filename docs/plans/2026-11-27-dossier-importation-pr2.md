@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- `trade_import` is a **generic app**: it never imports, names or depends on `marone_custom`, `morocco_localization` or `hrms`; no client name or value anywhere.
+- `trade_import` is a **generic app**: it never imports, names or depends on the tenant app, `morocco_localization` or `hrms`; no client name or value anywhere.
 - **No core edits.** Use Custom Fields (fixtures), `doc_events` and new DocTypes only.
 - **Every UI customization is exported to this app's fixtures** (Custom Fields, and the shipped cost-type records).
 - **User-facing text in French**, wrapped in `_()` in Python and `__()` in JavaScript.
@@ -18,7 +18,7 @@
 - **Standard chart only.** No dependency on the CGNC chart or the accountant (parked). The voucher credits the expense account that the cost invoice line was booked to, so any account works.
 - **Python formatting:** tabs; a ruff-format hook runs after each edit. Run `pre-commit run --all-files` in `apps/trade_import` before each commit.
 - **Commits:** reference `CHW-106`; end the message with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`; never put the text of a forced-flag option in a message.
-- **Test data is fictional.** `marone.localhost` holds real data: every test class rolls back (savepoint), and nothing is created there by hand.
+- **Test data is fictional.** Every test class rolls back (savepoint), and nothing is created by hand on the tenant site.
 
 **Execution order:** 1, 2, 3, 4, 5, 6, 7, 10, 8, 9 (Task 10 changes the cost code of Tasks 5 and 7; Task 8 builds the UI on top of it).
 
@@ -51,7 +51,7 @@
 
 ## Commands used in this plan
 
-Run from `C:\Users\Chouchou\Desktop\Ahmed\Code Projects\MaroneERP` in Git Bash. `SITE` is `generic.localhost` or `marone.localhost` (the latter holds real data: only the test modules, once, at the end of a task).
+Run from the project root in Git Bash. `SITE` is `generic.localhost` or `TENANT_SITE`, the tenant site (there, only the test modules, once, at the end of a task).
 
 ```bash
 export MSYS_NO_PATHCONV=1
@@ -147,7 +147,7 @@ Then delete `trade_import/dossier_flow.py`.
 $BENCH 'cd frappe-bench && bench build --app trade_import && bench --site generic.localhost clear-cache'
 $BENCH 'cd frappe-bench && bench --site generic.localhost run-tests --app trade_import'
 ```
-Expected: the same count as Step 1, all passing. Then run `trade_import.tests.test_dossier_importation` once on `marone.localhost` and check the leftover counts are 0 (`tabDossier Importation`, `tabSupplier` and `tabCompany` named `_Test DI%`, receipts and invoices with a Dossier).
+Expected: the same count as Step 1, all passing. Then run `trade_import.tests.test_dossier_importation` once on the tenant site and check the leftover counts are 0 (`tabDossier Importation`, `tabSupplier` and `tabCompany` named `_Test DI%`, receipts and invoices with a Dossier).
 
 - [ ] **Step 5: Commit**
 
@@ -2163,14 +2163,14 @@ The controller checks this task by hand in the browser (a subagent cannot): seed
 - [ ] **Step 1: Full runs**
 
 ```bash
-$BENCH 'cd frappe-bench && for s in generic.localhost marone.localhost; do bench --site $s migrate && bench --site $s run-tests --app trade_import 2>&1 | grep -E "^(OK|Ran|FAILED)"; done'
-$BENCH 'cd frappe-bench && bench --site marone.localhost mariadb -e "select count(*) from \`tabDossier Importation\`; select count(*) from \`tabLanded Cost Voucher\` where dossier_importation is not null; select count(*) from tabSupplier where name like \"_Test DI%\""'
+$BENCH 'cd frappe-bench && for s in generic.localhost TENANT_SITE; do bench --site $s migrate && bench --site $s run-tests --app trade_import 2>&1 | grep -E "^(OK|Ran|FAILED)"; done'
+$BENCH 'cd frappe-bench && bench --site TENANT_SITE mariadb -e "select count(*) from \`tabDossier Importation\`; select count(*) from \`tabLanded Cost Voucher\` where dossier_importation is not null; select count(*) from tabSupplier where name like \"_Test DI%\""'
 ```
-Expected: `OK` on both sites; the three counts 0. (The full suite on `marone.localhost` runs the older stock-comptable tests too, which roll back.)
+Expected: `OK` on both sites; the three counts 0. (The full suite on the tenant site runs the older stock-comptable tests too, which roll back.)
 
 - [ ] **Step 2: Fixtures round trip**
 
-`bench --site marone.localhost export-fixtures --app trade_import`, then `git status --short` and read the diff: the twelve Custom Fields and the nine cost types must be unchanged in content. Keep the exported formatting.
+`bench --site TENANT_SITE export-fixtures --app trade_import`, then `git status --short` and read the diff: the twelve Custom Fields and the nine cost types must be unchanged in content. Keep the exported formatting.
 
 - [ ] **Step 3: Amend the spec**
 
