@@ -13,7 +13,7 @@ from frappe import _
 from frappe.query_builder.functions import IfNull
 from frappe.utils import flt, getdate
 
-from trade_import.dossier import costs, rules, split
+from trade_import.dossier import access, costs, rules, split
 
 # The figures of a costing row, all set by the server on every save.
 PRICE_FIELDS = (
@@ -431,3 +431,60 @@ def set_prices(doc) -> None:
 		for field, value in values.items():
 			if flt(row.get(field)) != value:
 				row.set(field, value)
+
+
+def update_prices(dossier: str, prices: list[dict]) -> list[str]:
+	"""Write the ticked prices to the Dossier's selling price list; return the Item Price names.
+
+	Called only from the "Mettre à jour la liste de prix" dialog: no hook or job calls it. `prices`
+	holds the ticked rows only, as {"item_code", "rate"}, with the rate the user may have edited.
+	The Item Price in force today for the item and its stock unit is updated, else one is created.
+	"""
+	doc = frappe.get_doc("Dossier Importation", dossier)
+	doc.check_permission("read")
+	access.require_price_update()
+	if not isinstance(prices, list | tuple) or not all(isinstance(entry, dict) for entry in prices):
+		frappe.throw(_("Les prix envoyés ne sont pas lisibles."))
+	wanted = {entry.get("item_code"): entry for entry in prices}
+	if not wanted:
+		frappe.throw(_("Cochez au moins un article."))
+	if not doc.get("liste_prix"):
+		frappe.throw(_("Choisissez d'abord la liste de prix de vente du dossier, puis enregistrez."))
+	problem = price_list_problem(doc.liste_prix, doc.company)
+	if problem:
+		frappe.throw(problem, title=_("Liste de prix"))
+	precision = price_precision(frappe.get_cached_value("Company", doc.company, "default_currency"))
+	rows = {row.item_code: row for row in doc.get("prix") or []}
+	current = current_prices(list(rows), doc.liste_prix)
+	checked = []
+	for code, entry in wanted.items():
+		row = rows.get(code)
+		if not row:
+			frappe.throw(_("L'article {0} n'est pas dans ce dossier.").format(frappe.bold(code or "?")))
+		rate = flt(entry.get("rate"), precision)
+		if rate <= 0:
+			frappe.throw(_("Le prix de l'article {0} doit être supérieur à zéro.").format(frappe.bold(code)))
+		checked.append((code, row, rate))
+	written = []
+	for code, row, rate in checked:
+		hit = current.get((code, row.stock_uom))
+		if hit:
+			price = frappe.get_doc("Item Price", hit.name)
+			price.price_list_rate = rate
+		else:
+			price = frappe.get_doc(
+				{
+					"doctype": "Item Price",
+					"item_code": code,
+					"price_list": doc.liste_prix,
+					"uom": row.stock_uom,
+					"price_list_rate": rate,
+				}
+			)
+		# access.require_price_update() is the gate: ERPNext gives Item Price to its master managers only
+		price.save(ignore_permissions=True)
+		written.append(price.name)
+	# show the new current prices on the Dossier (a closed Dossier keeps its status)
+	doc.flags.from_linked_document = True
+	doc.save(ignore_permissions=True)
+	return written

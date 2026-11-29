@@ -6,7 +6,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
-from trade_import.dossier import costs, rules
+from trade_import.dossier import costs, pricing, rules
 from trade_import.dossier.lines import available_qty, check_stock_items
 
 
@@ -221,3 +221,11 @@ def close_dossier(dossier: str) -> None:
 	doc.status = rules.STATUS_CLOSED
 	doc.flags.from_linked_document = True
 	doc.save()
+
+
+@frappe.whitelist()
+def update_prices(dossier: str, prices: list[dict] | str) -> list[str]:
+	"""Write the ticked suggested prices to the Dossier's selling price list (the update dialog)."""
+	if isinstance(prices, str):
+		prices = json.loads(prices)
+	return pricing.update_prices(dossier, prices)

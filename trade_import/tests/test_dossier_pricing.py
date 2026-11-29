@@ -6,6 +6,7 @@ from frappe.utils import add_days, flt, nowdate
 from trade_import.dossier import api, costs
 from trade_import.tests.test_dossier_costs import CostTestCase
 from trade_import.tests.test_dossier_importation import make_order
+from trade_import.tests.utils import as_user, make_user
 
 ITEM_B = "_Test DI Item B"
 CARTON = "_Test DI Carton"
@@ -980,3 +981,81 @@ class TestSuggestedPrices(PriceTestCase):
 		dossier.liste_prix = selling
 		dossier.save()
 		self.assertEqual(flt(dossier.prix[0].prix_actuel), 0)
+
+
+class TestPriceUpdate(PriceTestCase):
+	def test_only_the_ticked_rows_are_written(self):
+		dossier = self.priced_groupage()
+		names = api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+		self.assertEqual(len(names), 1)
+		self.assertEqual(self.prices_of("_Test DI Vente", self.item_code), [39.34])
+		self.assertEqual(self.prices_of("_Test DI Vente", ITEM_B), [])
+		dossier.reload()
+		self.assertEqual(flt(dossier.prix[0].prix_actuel), 39.34)
+
+	def test_an_edited_value_updates_the_same_item_price(self):
+		dossier = self.priced_groupage()
+		first = api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+		second = api.update_prices(dossier.name, frappe.as_json([{"item_code": self.item_code, "rate": 40}]))
+		self.assertEqual(first, second)
+		self.assertEqual(self.prices_of("_Test DI Vente", self.item_code), [40])
+
+	def test_nothing_is_written_on_its_own(self):
+		self.priced_groupage()  # receipts, invoice and voucher submitted
+		self.assertEqual(frappe.db.count("Item Price", {"price_list": "_Test DI Vente"}), 0)
+
+	def test_an_estimated_row_is_written_when_ticked(self):
+		dossier = self.groupage()
+		dossier.liste_prix, dossier.taux_marge = self.price_list(), 25
+		dossier.save()
+		self.assertEqual(dossier.prix[1].source_cout, "Estimé")
+		api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.11}])
+		self.assertEqual(self.prices_of("_Test DI Vente", ITEM_B), [79.11])
+
+	def test_a_closed_dossier_updates_its_prices_and_stays_closed(self):
+		dossier = self.priced_groupage()
+		api.close_dossier(dossier.name)
+		api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.25}])
+		dossier.reload()
+		self.assertEqual((dossier.status, flt(dossier.prix[1].prix_actuel)), ("Clôturé", 79.25))
+
+	def test_a_list_in_another_currency_is_refused_at_update(self):
+		dossier = self.priced_groupage()
+		frappe.db.set_value(
+			"Dossier Importation",
+			dossier.name,
+			"liste_prix",
+			self.price_list("_Test DI Vente EUR", currency="EUR"),
+		)
+		with self.assertRaisesRegex(frappe.ValidationError, "devise de la société"):
+			api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+
+	def test_what_the_update_refuses(self):
+		dossier = self.priced_groupage()
+		with self.assertRaisesRegex(frappe.ValidationError, "Cochez"):
+			api.update_prices(dossier.name, [])
+		with self.assertRaisesRegex(frappe.ValidationError, "pas dans ce dossier"):
+			api.update_prices(dossier.name, [{"item_code": "_Test DI Freight", "rate": 10}])
+		with self.assertRaisesRegex(frappe.ValidationError, "supérieur à zéro"):
+			api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 0}])
+		self.assertEqual(frappe.db.count("Item Price", {"price_list": "_Test DI Vente"}), 0)
+
+	def test_a_dossier_without_a_list_is_refused(self):
+		dossier = self.receive_groupage(self.groupage())
+		with self.assertRaisesRegex(frappe.ValidationError, "liste de prix de vente du dossier"):
+			api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+
+	def test_an_import_manager_updates_prices_without_item_price_rights(self):
+		dossier = self.priced_groupage()
+		user = make_user("_test_di_import@example.com", "Responsable Import", case=self)
+		self.assertFalse(frappe.has_permission("Item Price", "create", user=user))
+		with as_user(user):
+			(name,) = api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.25}])
+		self.assertEqual(frappe.db.get_value("Item Price", name, ["owner", "price_list_rate"]), (user, 79.25))
+
+	def test_a_purchase_manager_cannot_update_prices(self):
+		dossier = self.priced_groupage()
+		with as_user(make_user("_test_di_purchase_manager@example.com", "Purchase Manager", case=self)):
+			with self.assertRaises(frappe.PermissionError):
+				api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.25}])
+		self.assertEqual(frappe.db.count("Item Price", {"price_list": "_Test DI Vente"}), 0)
