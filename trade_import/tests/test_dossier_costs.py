@@ -2352,6 +2352,60 @@ class TestReopen(CostTestCase):
 		dossier = self.closed_dossier()
 		with as_user(make_user("_test_di_import@example.com", "Responsable Import", case=self)):
 			self.assertEqual(api.reopen_dossier(dossier.name, "Redressement"), "Coûts finalisés")
+		self.assertEqual(self.status(dossier), "Coûts finalisés")
+		(comment,) = self.comments(dossier)
+		self.assertIn("Dossier rouvert. Motif : Redressement", comment)
+
+	def test_an_import_manager_limited_to_another_company_cannot_reopen_and_does_not_lock(self):
+		dossier = self.closed_dossier()
+		other = frappe.get_doc(
+			{
+				"doctype": "Company",
+				"company_name": "_Test DI Other Reopen",
+				"abbr": "TDP",
+				"default_currency": self.company_currency,
+				"country": frappe.db.get_value("Company", self.company, "country"),
+			}
+		).insert(ignore_permissions=True)
+		user = make_user("_test_di_import_other@example.com", "Responsable Import", case=self)
+		permission = frappe.get_doc(
+			{"doctype": "User Permission", "user": user, "allow": "Company", "for_value": other.name}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "User Permission", permission.name, force=True)
+		frappe.clear_cache(user=user)
+		real_get_doc = frappe.get_doc
+		locked = []
+
+		def spy(*args, **kwargs):
+			if kwargs.get("for_update"):
+				locked.append(args)
+			return real_get_doc(*args, **kwargs)
+
+		with as_user(user), patch.object(frappe, "get_doc", spy), self.assertRaises(frappe.PermissionError):
+			api.reopen_dossier(dossier.name, "Redressement")
+		self.assertEqual(locked, [])
+		self.assertEqual(self.status(dossier), "Clôturé")
+
+	def test_the_reason_is_capped_at_500_characters(self):
+		dossier = self.closed_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "500"):
+			api.reopen_dossier(dossier.name, "x" * 501)
+		self.assertEqual(self.status(dossier), "Clôturé")
+		self.assertEqual(api.reopen_dossier(dossier.name, "x" * 500), "Coûts finalisés")
+
+	def test_reopening_after_the_voucher_was_cancelled_while_closed_gives_received(self):
+		dossier = self.closed_dossier()
+		voucher = frappe.get_all(
+			"Landed Cost Voucher",
+			filters={"dossier_importation": dossier.name, "docstatus": 1},
+			pluck="name",
+		)[0]
+		# a closed Dossier refuses the cancel through the form: the guard is lifted for this one cancel
+		with patch.object(costs, "_check_dossier_open"):
+			frappe.get_doc("Landed Cost Voucher", voucher).cancel()
+		self.assertEqual(self.status(dossier), "Clôturé")
+		self.assertEqual(api.reopen_dossier(dossier.name, "Voucher annulé"), "Réceptionné")
+		self.assertEqual(self.status(dossier), "Réceptionné")
 
 	def test_a_plain_save_or_set_value_does_not_reopen(self):
 		dossier = self.closed_dossier()

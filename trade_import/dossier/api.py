@@ -223,6 +223,9 @@ def close_dossier(dossier: str) -> None:
 	doc.save()
 
 
+MAX_REOPEN_REASON = 500
+
+
 @frappe.whitelist()
 def reopen_dossier(dossier: str, reason: str) -> str:
 	"""Reopen a closed Dossier: an import manager only, with a reason logged as a comment.
@@ -233,11 +236,18 @@ def reopen_dossier(dossier: str, reason: str) -> str:
 	refused, and the only way out of "Clôturé" is this method.
 	"""
 	access.require_import_manager(_("Seul un responsable des importations peut rouvrir un dossier."))
-	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
-	doc.check_permission("write")
+	# rights first (doctype, then this document), so a refused user never takes the row lock
+	frappe.has_permission("Dossier Importation", "write", throw=True)
+	frappe.has_permission("Dossier Importation", "write", dossier, throw=True)
 	reason = (reason or "").strip()
 	if not reason:
 		frappe.throw(_("Indiquez le motif de la réouverture."), title=_("Motif requis"))
+	if len(reason) > MAX_REOPEN_REASON:
+		frappe.throw(
+			_("Le motif ne peut pas dépasser {0} caractères.").format(MAX_REOPEN_REASON),
+			title=_("Motif trop long"),
+		)
+	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
 	if doc.status != rules.STATUS_CLOSED:
 		frappe.throw(_("Le dossier {0} n'est pas clôturé.").format(frappe.bold(doc.name)))
 	doc.status = None  # compute_status keeps "Clôturé"; cleared, the save computes it again
