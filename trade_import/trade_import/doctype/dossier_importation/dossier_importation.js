@@ -585,6 +585,8 @@ function open_price_dialog(frm, info) {
 				prix_actuel: current[row.item_code] ?? row.prix_actuel,
 				suggestion: [suggestion, ...notes].join(" "),
 				prix: row.prix_suggere,
+				// A grid Currency column reads its currency from a field of the row, not from a code.
+				currency,
 			};
 		});
 	const dialog = new frappe.ui.Dialog({
@@ -615,6 +617,7 @@ function open_price_dialog(frm, info) {
 				in_place_edit: true,
 				data: rows,
 				fields: [
+					{ fieldname: "currency", fieldtype: "Link", options: "Currency", hidden: 1 },
 					{
 						fieldname: "item_code",
 						fieldtype: "Link",
@@ -644,7 +647,7 @@ function open_price_dialog(frm, info) {
 					{
 						fieldname: "cout_unitaire",
 						fieldtype: "Currency",
-						options: currency,
+						options: "currency",
 						precision: 6,
 						label: __("Coût de revient"),
 						in_list_view: 1,
@@ -654,7 +657,7 @@ function open_price_dialog(frm, info) {
 					{
 						fieldname: "prix_actuel",
 						fieldtype: "Currency",
-						options: currency,
+						options: "currency",
 						label: __("Prix actuel HT"),
 						in_list_view: 1,
 						read_only: 1,
@@ -671,7 +674,7 @@ function open_price_dialog(frm, info) {
 					{
 						fieldname: "prix",
 						fieldtype: "Currency",
-						options: currency,
+						options: "currency",
 						label: __("Nouveau prix HT"),
 						in_list_view: 1,
 						columns: 2,
@@ -709,7 +712,7 @@ function open_price_dialog(frm, info) {
 					const warnings = warnings_html(result.warnings);
 					if (warnings) {
 						frappe.msgprint({
-							title: __("Prix dans une autre unité"),
+							title: __("Prix à vérifier"),
 							message: warnings,
 							indicator: "orange",
 						});
