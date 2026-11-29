@@ -224,6 +224,13 @@ def close_dossier(dossier: str) -> None:
 
 
 @frappe.whitelist()
+def get_markup_default() -> float:
+	"""The settings' markup, shown on a new Dossier's form (before_insert applies it when unset)."""
+	frappe.has_permission("Dossier Importation", "create", throw=True)
+	return flt(frappe.get_single_value("Trade Import Settings", "taux_marge_defaut"))
+
+
+@frappe.whitelist()
 def get_price_dialog(dossier: str) -> dict:
 	"""The current prices and the warnings the update dialog shows, read when it opens."""
 	return pricing.price_dialog(dossier)

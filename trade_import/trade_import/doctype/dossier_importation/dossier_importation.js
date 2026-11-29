@@ -6,6 +6,14 @@ frappe.ui.form.on("Dossier Importation", {
 	setup(frm) {
 		frm.set_query("liste_prix", () => ({ filters: { selling: 1, enabled: 1 } }));
 	},
+	onload(frm) {
+		// A new Dossier shows the settings' markup. Only an unset rate takes it: a typed 0 % stays 0 %
+		// (the server's before_insert applies the same rule).
+		if (!frm.is_new() || frm.doc.taux_marge != null) return;
+		frappe.call("trade_import.dossier.api.get_markup_default").then(({ message }) => {
+			if (frm.is_new() && frm.doc.taux_marge == null) frm.set_value("taux_marge", message);
+		});
+	},
 	refresh(frm) {
 		if (frm.is_new()) return;
 		const group = __("Actions");
@@ -483,7 +491,7 @@ function can_update_prices() {
 }
 
 function add_price_button(frm, group) {
-	const suggested = (frm.doc.prix || []).some((row) => flt(row.prix_suggere) > 0);
+	const suggested = (frm.doc.prix || []).some((row) => flt(row.cout_unitaire) > 0);
 	if (!frm.doc.liste_prix || !suggested || !can_update_prices()) return;
 	frm.add_custom_button(
 		__("Mettre à jour la liste de prix"),
@@ -527,21 +535,26 @@ function open_price_dialog(frm, info) {
 	const currency = frappe.get_doc(":Company", frm.doc.company)?.default_currency;
 	const current = info.current || {};
 	const rows = (frm.doc.prix || [])
-		.filter((row) => flt(row.prix_suggere) > 0)
+		// A row whose suggestion rounds to 0 stays visible, with a note: the user types the price.
+		.filter((row) => flt(row.cout_unitaire) > 0)
 		.map((row, index) => {
 			const estimated = row.source_cout === SOURCE_ESTIMATE;
+			const rounded_to_zero = flt(row.prix_suggere) <= 0;
 			const suggestion = format_currency(row.prix_suggere, currency);
+			const notes = [];
+			if (estimated) notes.push(__("(estimé)"));
+			if (rounded_to_zero) notes.push(__("(arrondi à 0 : saisissez le prix)"));
 			return {
 				name: `prix-${index + 1}`,
 				idx: index + 1,
 				// An estimated cost is not final: the user ticks it knowingly.
-				__checked: estimated ? 0 : 1,
+				__checked: estimated || rounded_to_zero ? 0 : 1,
 				item_code: row.item_code,
 				stock_uom: row.stock_uom,
 				source_cout: row.source_cout,
 				cout_unitaire: row.cout_unitaire,
 				prix_actuel: current[row.item_code] ?? row.prix_actuel,
-				suggestion: estimated ? `${suggestion} ${__("(estimé)")}` : suggestion,
+				suggestion: [suggestion, ...notes].join(" "),
 				prix: row.prix_suggere,
 			};
 		});

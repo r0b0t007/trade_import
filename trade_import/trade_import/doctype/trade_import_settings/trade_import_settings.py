@@ -8,7 +8,7 @@ class TradeImportSettings(Document):
 	"""Single settings DocType controlling white-label Trade Import options."""
 
 	def validate(self):
-		"""Drop duplicate currency rows, refuse a disabled currency, a negative markup or a buying list."""
+		"""Drop duplicate currency rows; refuse a disabled currency, a negative markup or a default list that cannot take prices."""
 		currencies = []
 		for row in self.supplier_currencies:
 			if not row.currency or row.currency in currencies:
@@ -19,14 +19,13 @@ class TradeImportSettings(Document):
 		self.set("supplier_currencies", [{"currency": currency} for currency in currencies])
 		if flt(self.get("taux_marge_defaut")) < 0:
 			frappe.throw(_("Le taux de marge par défaut ne peut pas être négatif."))
-		if self.get("liste_prix_vente_defaut") and not frappe.db.get_value(
-			"Price List", self.liste_prix_vente_defaut, "selling"
-		):
-			frappe.throw(
-				_("La liste de prix {0} n'est pas une liste de vente.").format(
-					frappe.bold(self.liste_prix_vente_defaut)
-				)
-			)
+		if self.get("liste_prix_vente_defaut"):
+			from trade_import.dossier.pricing import price_list_problem
+
+			# the currency is checked against each Dossier's company, when the default is applied
+			problem = price_list_problem(self.liste_prix_vente_defaut, None)
+			if problem:
+				frappe.throw(problem)
 
 	def on_update(self):
 		"""Create the payable accounts of any newly listed currency, for every existing company.

@@ -1296,3 +1296,38 @@ class TestPricesExcludingTax(PriceTestCase):
 			api.get_price_dialog(dossier.name)["tax_warning"],
 			"La taxe de vente par défaut est incluse dans le prix : ces prix HT seraient lus TTC.",
 		)
+
+
+class TestPricingDetails(PriceTestCase):
+	def test_a_typed_zero_markup_is_kept(self):
+		self.set_single("Trade Import Settings", "taux_marge_defaut", 25)
+		self.assertEqual(flt(self.dossier(taux_marge=0).taux_marge), 0)
+		self.assertEqual(flt(self.dossier().taux_marge), 25)  # unset: the default
+		self.assertEqual(api.get_markup_default(), 25)  # what a new form shows
+
+	def test_the_dialog_reads_the_current_price_when_it_opens(self):
+		dossier = self.priced_groupage()
+		self.item_price(self.item_code, dossier.liste_prix, 35)  # after the Dossier's last save
+		saved = frappe.db.get_value(
+			"Dossier Importation Prix", {"parent": dossier.name, "item_code": self.item_code}, "prix_actuel"
+		)
+		self.assertEqual(flt(saved), 0)
+		self.assertEqual(api.get_price_dialog(dossier.name)["current"][self.item_code], 35)
+
+	def test_an_unreadable_or_repeated_item_writes_nothing(self):
+		dossier = self.priced_groupage()
+		valid = {"item_code": self.item_code, "rate": 39.34}
+		with self.assertRaisesRegex(frappe.ValidationError, "pas lisible"):
+			api.update_prices(dossier.name, [valid, {"item_code": [ITEM_B], "rate": 79.25}])
+		with self.assertRaisesRegex(frappe.ValidationError, "deux fois"):
+			api.update_prices(dossier.name, [valid, {"item_code": self.item_code, "rate": 40}])
+		self.assertEqual(frappe.db.count("Item Price", {"price_list": dossier.liste_prix}), 0)
+
+	def test_the_settings_refuse_a_disabled_list(self):
+		settings = frappe.get_single("Trade Import Settings")
+		settings.liste_prix_vente_defaut = self.price_list("_Test DI Vente EUR", currency="EUR")
+		settings.validate()  # the currency is checked against each Dossier's company
+		settings.liste_prix_vente_defaut = self.price_list()
+		frappe.db.set_value("Price List", settings.liste_prix_vente_defaut, "enabled", 0)
+		with self.assertRaisesRegex(frappe.ValidationError, "désactivée"):
+			settings.validate()

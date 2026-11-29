@@ -6,6 +6,9 @@ from trade_import.dossier import costs, lines, pricing
 class DossierImportation(Document):
 	"""One shipment: its orders, receipts and costs. The logic is in trade_import.dossier."""
 
+	def before_insert(self):
+		pricing.apply_pricing_defaults(self)
+
 	def validate(self):
 		if not self.flags.get("from_linked_document"):
 			# A user save (form or REST API): what the server computes comes from the saved Dossier.

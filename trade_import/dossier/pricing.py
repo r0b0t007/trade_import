@@ -346,8 +346,11 @@ def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict
 		row.idx = idx
 
 
-def price_list_problem(price_list: str, company: str) -> str | None:
-	"""Why a price list cannot take the Dossier's suggested prices, in French; None when it can."""
+def price_list_problem(price_list: str, company: str | None) -> str | None:
+	"""Why a price list cannot take the Dossier's suggested prices, in French; None when it can.
+
+	Without a company (the settings' default list) the currency is not checked.
+	"""
 	values = frappe.db.get_value(
 		"Price List", price_list, ["currency", "selling", "enabled", "price_not_uom_dependent"], as_dict=True
 	)
@@ -363,6 +366,8 @@ def price_list_problem(price_list: str, company: str) -> str | None:
 		return _(
 			"La liste de prix {0} a « Prix non dépendant de l'UdM » coché : un prix par unité de stock y serait appliqué tel quel à un carton. Choisissez une autre liste."
 		).format(name)
+	if not company:
+		return None
 	currency = frappe.get_cached_value("Company", company, "default_currency")
 	if values.currency != currency:
 		return _(
@@ -371,20 +376,27 @@ def price_list_problem(price_list: str, company: str) -> str | None:
 	return None
 
 
+def apply_pricing_defaults(doc) -> None:
+	"""Before a Dossier is inserted: the settings' markup when none is set, and the settings' list.
+
+	Only an unset markup (None) takes the default: a typed 0 % stays 0 %. The list is applied when
+	the Dossier has none and it passes `price_list_problem` for the Dossier's company.
+	"""
+	if doc.get("taux_marge") is None:
+		doc.taux_marge = flt(frappe.get_single_value("Trade Import Settings", "taux_marge_defaut"))
+	if not doc.get("liste_prix"):
+		default = frappe.get_single_value("Trade Import Settings", "liste_prix_vente_defaut")
+		if default and not price_list_problem(default, doc.company):
+			doc.liste_prix = default
+
+
 def check_pricing_inputs(doc) -> None:
-	"""On a user save: the settings defaults for a new Dossier, then the markup and the price list.
+	"""On a user save: the markup and the price list.
 
 	The list is checked when it is chosen or changed: a list disabled later does not block the
 	Dossier's other edits (the price update checks it again).
 	"""
 	before = None if doc.is_new() else doc.get_doc_before_save()
-	if doc.is_new():
-		if not flt(doc.get("taux_marge")):
-			doc.taux_marge = flt(frappe.get_single_value("Trade Import Settings", "taux_marge_defaut"))
-		if not doc.get("liste_prix"):
-			default = frappe.get_single_value("Trade Import Settings", "liste_prix_vente_defaut")
-			if default and not price_list_problem(default, doc.company):
-				doc.liste_prix = default
 	if flt(doc.get("taux_marge")) < 0:
 		frappe.throw(_("Le taux de marge ne peut pas être négatif."), title=_("Taux de marge"))
 	if doc.get("liste_prix") and (
@@ -580,7 +592,14 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 	access.require_price_update()
 	if not isinstance(prices, list | tuple) or not all(isinstance(entry, dict) for entry in prices):
 		frappe.throw(_("Les prix envoyés ne sont pas lisibles."))
-	wanted = {entry.get("item_code"): entry for entry in prices}
+	wanted = {}
+	for entry in prices:
+		code = entry.get("item_code")
+		if not isinstance(code, str) or not code:
+			frappe.throw(_("Un article envoyé n'est pas lisible."))
+		if code in wanted:
+			frappe.throw(_("L'article {0} est envoyé deux fois.").format(frappe.bold(code)))
+		wanted[code] = entry
 	if not wanted:
 		frappe.throw(_("Cochez au moins un article."))
 	if not doc.get("liste_prix"):
@@ -594,7 +613,7 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 	for code, entry in wanted.items():
 		row = rows.get(code)
 		if not row:
-			frappe.throw(_("L'article {0} n'est pas dans ce dossier.").format(frappe.bold(code or "?")))
+			frappe.throw(_("L'article {0} n'est pas dans ce dossier.").format(frappe.bold(code)))
 		rate = flt(entry.get("rate"), precision)
 		if rate <= 0:
 			frappe.throw(_("Le prix de l'article {0} doit être supérieur à zéro.").format(frappe.bold(code)))
