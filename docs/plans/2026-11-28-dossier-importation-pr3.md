@@ -77,8 +77,8 @@ All amounts are in the company currency. "Rounded" means `flt(value, precision)`
 | Estimated costs on the Dossier | Fret international 150.00 (Poids), Droits de douane 300.00 (Valeur) | |
 | Freight estimate, 150 by weight 100 / 40 | 107.14 | 42.86 (largest remainder takes the cent) |
 | Duties estimate, 300 by value 2700 / 540 | 250.00 | 50.00 |
-| Estimated unit cost | (2700 + 357.14) / 100 = **30.57** | (540 + 92.86) / 10 = **63.29** |
-| Suggested price (estimate) | 30.57 × 1.25 = 38.2125 → **38.21** | 63.29 × 1.25 = 79.1125 → **79.11** |
+| Estimated unit cost (6 decimals) | (2700 + 357.14) / 100 = **30.5714** | (540 + 92.86) / 10 = **63.286** |
+| Suggested price (estimate) | 30.5714 × 1.25 = 38.21425 → **38.21** | 63.286 × 1.25 = 79.1075 → **79.11** |
 | Receipts | lot 1: 60 at 11.0 = 1650.00, 60 kg; lot 2: 40 at 11.2 = 1120.00, 40 kg | 10 at 10.8 = 540.00, 40 kg |
 | Cost invoice | Fret international 140.00, Droits de douane 331.00 | |
 | Estimate with the invoiced amounts (before the voucher) | (2770 + 100 + 277) / 100 = 31.47 | (540 + 40 + 54) / 10 = 63.40 |
