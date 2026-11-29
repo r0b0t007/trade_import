@@ -473,14 +473,20 @@ def _charge_type_row(doc, type_frais: str):
 	)
 
 
-def stock_reception_lines(doc) -> list:
-	"""The received lines that take costs: stock items only, no fixed asset (one rule for all callers)."""
-	stock_items = {
+def costed_items(codes) -> set[str]:
+	"""The items that take costs: stock items only, no fixed asset (one rule for all callers)."""
+	return {
 		code
-		for code in {row.item_code for row in doc.receptions}
-		if frappe.get_cached_value("Item", code, "is_stock_item")
+		for code in set(codes)
+		if code
+		and frappe.get_cached_value("Item", code, "is_stock_item")
 		and not frappe.get_cached_value("Item", code, "is_fixed_asset")
 	}
+
+
+def stock_reception_lines(doc) -> list:
+	"""The received lines that take costs (`costed_items`)."""
+	stock_items = costed_items(row.item_code for row in doc.receptions)
 	return [row for row in doc.receptions if row.item_code in stock_items]
 
 
@@ -668,7 +674,10 @@ def create_voucher(dossier: str) -> str:
 	the draft is written by the server, and submitting it needs the user's own Landed Cost Voucher
 	rights.
 	"""
-	# Rights first: a user without access must not lock the row or learn whether the name exists.
+	# Rights first, before the row lock. A user without write on Dossier Importation is refused
+	# before any name is looked up, so learns nothing. A user with write but limited by a User
+	# Permission can still tell a missing name (not found) from one out of reach (not permitted).
+	frappe.has_permission("Dossier Importation", "write", throw=True)
 	frappe.has_permission("Dossier Importation", "write", dossier, throw=True)
 	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
 	access.require_finalise()

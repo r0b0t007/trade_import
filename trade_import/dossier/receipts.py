@@ -4,6 +4,8 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
+from trade_import.dossier import costs
+
 
 def refresh_from_receipts(dossier: str, ignore_receipt: str | None = None) -> None:
 	"""Received quantities, receipt references and rates of the Dossier lines, from the receipts.
@@ -91,6 +93,44 @@ def receipt_on_submit(doc, method=None) -> None:
 def receipt_on_cancel(doc, method=None) -> None:
 	if doc.get("dossier_importation"):
 		refresh_from_receipts(doc.dossier_importation, ignore_receipt=doc.name)
+
+
+def goods_invoice_on_change(doc, method=None) -> None:
+	"""A goods invoice billed against a Dossier's receipts refreshes that Dossier, on submit and cancel.
+
+	With "set landed cost based on purchase invoice rate", ERPNext writes the invoice's difference
+	into the receipt rows (`amount_difference_with_purchase_invoice`, with `db_set`) and revalues
+	them, without saving the receipt: no receipt event reaches the Dossier, so its landed cost per
+	item would stay on the old value. Lines billed through the order (no receipt on the line) are
+	found by their order line. A cost invoice's own Dossier is refreshed by `costs.invoice_on_submit`.
+	"""
+	if doc.get("update_stock"):
+		return
+	receipt_names = list({row.purchase_receipt for row in doc.items if row.get("purchase_receipt")})
+	order_lines = list(
+		{row.po_detail for row in doc.items if row.get("po_detail") and not row.get("pr_detail")}
+	)
+	dossiers = set()
+	if receipt_names:
+		dossiers.update(
+			frappe.get_all(
+				"Purchase Receipt",
+				filters={"name": ("in", receipt_names), "dossier_importation": ("is", "set")},
+				pluck="dossier_importation",
+			)
+		)
+	if order_lines:
+		dossiers.update(
+			frappe.get_all(
+				"Dossier Importation Reception",
+				filters={"purchase_order_item": ("in", order_lines)},
+				pluck="parent",
+			)
+		)
+	if any(row.get("type_frais_importation") for row in doc.items):
+		dossiers.discard(doc.get("dossier_importation"))
+	for dossier in sorted(dossiers):
+		costs.refresh_costs(dossier)
 
 
 def link_purchase_document(doc, method=None) -> None:
