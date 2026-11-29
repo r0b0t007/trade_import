@@ -5,13 +5,14 @@ Posted basis: what ERPNext holds in stock for each received row (`valuation_rate
 the order value of what is still to receive, plus the share of what the Dossier has not posted yet:
 for each cost line its best known amount (the actual when invoiced, else the estimate) less what
 its vouchers posted. Full basis: each row's goods value (receipt value plus the goods invoice
-difference) and its own valuation charges, plus its share of every cost line at its best known
-amount. Both split as the voucher splits. So the estimate never falls below the stock value (a
-manual voucher's charges are in the posted basis only) and never misses a cost (a lot received
-after a voucher missed its costs: the full basis has them). Actual: what ERPNext posted into stock
-for each received row, read from its Purchase Receipt Item once a voucher of the Dossier is submitted.
-An item's unit cost is the actual ("Réel") only when it is complete, else the estimate ("Estimé"):
-see `_is_complete`. The formula and a worked example are in
+difference), its own valuation charges and what vouchers made outside the Dossier put on it (they
+stay in stock through a cancel and redo of the Dossier's vouchers), plus its share of every cost
+line at its best known amount. Both split as the voucher splits. So the estimate never falls below
+the stock value and never misses a cost (a lot received after a voucher missed its costs: the full
+basis has them). Actual: what ERPNext posted into stock for each received row, read from its
+Purchase Receipt Item once a voucher of the Dossier is submitted. An item's unit cost is the actual
+("Réel") only when it is complete and no lot of the Dossier missed a voucher, else "Estimé": see
+`_is_complete` and `_set_item_rows`. The formula and a worked example are in
 docs/plans/2026-11-28-dossier-importation-pr3.md.
 """
 
@@ -170,10 +171,11 @@ def _line_estimates(doc, lines: dict[str, object], received: list[frappe._dict])
 	order value (`valeur_mad` less the received rows) with its share of the line's weight and volume.
 	`posted`: each received row at what ERPNext holds for it in stock (its goods, its own charges,
 	the goods invoice difference and every submitted voucher), plus each part's share of what the
-	Dossier has not posted yet. `full`: each received row at its goods value and its own charges,
-	plus each part's share of every cost line at its best known amount. `goods` and `charges` are
-	the larger basis of the line (`_larger_basis`); the item row compares the sums of its lines'
-	bases, not the lines' figures.
+	Dossier has not posted yet. `full`: each received row at its goods value and the charges a redo
+	keeps (`full_charges`: its own, and those of vouchers made outside the Dossier), plus each
+	part's share of every cost line at its best known amount. `goods` and `charges` are the larger
+	basis of the line (`_larger_basis`); the item row compares the sums of its lines' bases, not the
+	lines' figures, so the lines of an item can add up to a few cents more than its costing row.
 	"""
 	value_precision = frappe.get_precision("Dossier Importation Article", "valeur_mad")
 	by_line: dict[str, list[frappe._dict]] = {}
@@ -194,7 +196,7 @@ def _line_estimates(doc, lines: dict[str, object], received: list[frappe._dict])
 				goods=value,
 				charges=0.0,
 				full_goods=value,
-				own_charges=0.0,
+				full_charges=0.0,
 				valeur=value,
 				quantite=qty,
 				poids=max(flt(row.poids_kg) - sum(entry.poids for entry in mine), 0),
@@ -220,7 +222,7 @@ def _line_estimates(doc, lines: dict[str, object], received: list[frappe._dict])
 		estimate.posted.goods += part.goods
 		estimate.posted.charges += part.charges + pending[part.key]
 		estimate.full.goods += part.full_goods
-		estimate.full.charges += part.own_charges + full[part.key]
+		estimate.full.charges += part.full_charges + full[part.key]
 	for estimate in estimates.values():
 		estimate.update(_larger_basis([estimate]))
 	return estimates
@@ -252,8 +254,11 @@ def _received_rows(doc) -> tuple[list[frappe._dict], list[frappe._dict]]:
 	landed_cost_voucher_amount (ERPNext keeps it equal to the applicable charges of the submitted
 	vouchers on the row, a voucher made outside the Dossier included); goods = total - charges. For
 	the full basis of the estimate: full_goods = the receipt value (`base_net_amount`) +
-	amount_difference_with_purchase_invoice (the goods invoice difference), own_charges =
-	item_tax_amount. Each row also carries the figures the voucher splits on
+	amount_difference_with_purchase_invoice (the goods invoice difference), full_charges =
+	item_tax_amount + what vouchers made outside the Dossier put on the row
+	(landed_cost_voucher_amount less the applicable charges of this Dossier's submitted vouchers on
+	it), the charges that stay in stock when the Dossier's vouchers are cancelled and made again.
+	Each row also carries the figures the voucher splits on
 	(`costs._stock_reception_rows`), in the voucher's order (the Dossier's received rows), so a tied
 	remainder of a split goes to the same row.
 
@@ -292,6 +297,7 @@ def _received_rows(doc) -> tuple[list[frappe._dict], list[frappe._dict]]:
 		)
 	)
 	listed: dict[str, set[str]] = {}
+	charged: dict[str, float] = {}  # row -> the applicable charges of this Dossier's submitted vouchers
 	if vouchers:
 		voucher = frappe.qb.DocType("Landed Cost Voucher")
 		voucher_item = frappe.qb.DocType("Landed Cost Item")
@@ -299,7 +305,11 @@ def _received_rows(doc) -> tuple[list[frappe._dict], list[frappe._dict]]:
 			frappe.qb.from_(voucher_item)
 			.join(voucher)
 			.on(voucher_item.parent == voucher.name)
-			.select(voucher_item.purchase_receipt_item, voucher.name.as_("voucher"))
+			.select(
+				voucher_item.purchase_receipt_item,
+				voucher_item.applicable_charges,
+				voucher.name.as_("voucher"),
+			)
 			.where(
 				(voucher.docstatus == 1)
 				& (voucher.dossier_importation == doc.name)
@@ -308,6 +318,9 @@ def _received_rows(doc) -> tuple[list[frappe._dict], list[frappe._dict]]:
 			.run(as_dict=True)
 		):
 			listed.setdefault(entry.purchase_receipt_item, set()).add(entry.voucher)
+			charged[entry.purchase_receipt_item] = charged.get(entry.purchase_receipt_item, 0) + flt(
+				entry.applicable_charges
+			)
 	precision = frappe.get_precision("Purchase Receipt Item", "base_net_amount")
 	received = []
 	by_name = {entry.name: entry for entry in entries}
@@ -318,6 +331,8 @@ def _received_rows(doc) -> tuple[list[frappe._dict], list[frappe._dict]]:
 		total = flt(flt(entry.valuation_rate) * flt(entry.stock_qty), precision)
 		own_charges = flt(entry.item_tax_amount, precision)
 		charges = flt(own_charges + flt(entry.landed_cost_voucher_amount), precision)
+		# what vouchers made outside the Dossier put on the row: a redo of the Dossier's keeps it
+		outside = flt(flt(entry.landed_cost_voucher_amount) - charged.get(entry.name, 0), precision)
 		received.append(
 			frappe._dict(
 				key=entry.name,
@@ -329,7 +344,7 @@ def _received_rows(doc) -> tuple[list[frappe._dict], list[frappe._dict]]:
 				full_goods=flt(
 					flt(row.base_net_amount) + flt(entry.amount_difference_with_purchase_invoice), precision
 				),
-				own_charges=own_charges,
+				full_charges=flt(own_charges + outside, precision),
 				covered=listed.get(entry.name, set()) == vouchers,
 				valeur=flt(row.base_net_amount),
 				quantite=flt(row.stock_qty),
@@ -364,7 +379,8 @@ def _is_complete(lines: list, posted: list[frappe._dict], nothing_pending: bool)
 	Nothing is pending on the Dossier's cost lines (`_nothing_pending`), every item line of the item
 	is fully received, and every received row of it is covered by every submitted voucher of the
 	Dossier (`_received_rows`). A lot received after a voucher, a cost invoice not yet posted or an
-	expected cost not invoiced yet leaves the item on its estimate.
+	expected cost not invoiced yet leaves the item on its estimate. A lot of another item received
+	after a voucher leaves it "Estimé" too, on this figure (`_set_item_rows`).
 	"""
 	if not nothing_pending or not posted:
 		return False
@@ -373,14 +389,15 @@ def _is_complete(lines: list, posted: list[frappe._dict], nothing_pending: bool)
 	return all(entry.covered for entry in posted)
 
 
-def _remark(lines: list, posted: list[frappe._dict], only_expected: bool) -> str | None:
+def _remark(lines: list, posted: list[frappe._dict], only_expected: bool, late: bool) -> str | None:
 	"""Why an item stays "Estimé", when the user can act on it; None otherwise.
 
-	A received row not covered by every voucher of the Dossier: only one voucher spreading every
-	cost over every row values that lot right. Else, when the expected costs not invoiced yet are
-	all that keeps the item from "Réel": zero the estimate of a cost that will not come.
+	`late`: a received row of the Dossier, of any item, is not covered by every voucher of the
+	Dossier: only one voucher spreading every cost over every row values that lot right, and it
+	moves every item's share. Else, when the expected costs not invoiced yet are all that keeps the
+	item from "Réel": zero the estimate of a cost that will not come.
 	"""
-	if any(not entry.covered for entry in posted):
+	if late:
 		return _(
 			"Un lot reçu après le bon de coût d'achat n'a pas reçu tous les frais : annulez les bons et finalisez à nouveau."
 		)
@@ -395,9 +412,12 @@ def _set_item_rows(
 	"""One costing row per costed item, updated in place (keyed by item); a row of no costed item is dropped.
 
 	The actual from `posted` when it is complete, else the estimate: the larger of the sums of its
-	lines' two bases (`_line_estimates`, `_larger_basis`). A row whose figures did not change is
-	left as it is, so a save without change writes no new Version. An item held on its estimate by
-	something the user can fix gets a hint (`remarque`, see `_remark`).
+	lines' two bases (`_line_estimates`, `_larger_basis`). While a received row of the Dossier is not
+	covered by every voucher (a lot received after one), every item is "Estimé" with the late-lot
+	hint: the redo it needs spreads every cost again. An item complete on its own rows keeps its
+	actual figure (what is in stock), only its source and hint change. A row whose figures did not
+	change is left as it is, so a save without change writes no new Version. An item held on its
+	estimate by something the user can fix gets a hint (`remarque`, see `_remark`).
 	"""
 	codes = list(dict.fromkeys(row.item_code for row in doc.articles if row.item_code in costed))
 	items = (
@@ -429,6 +449,7 @@ def _set_item_rows(
 	existing: dict[str, object] = {}
 	for row in doc.get("prix") or []:
 		existing.setdefault(row.item_code, row)  # a second or hand-added row of an item is dropped
+	late = any(not entry.covered for entry in posted)
 	kept = []
 	for code in codes:
 		lines = [row for row in doc.articles if row.item_code == code]
@@ -437,7 +458,7 @@ def _set_item_rows(
 			qty = sum(entry.stock_qty for entry in actual)
 			goods = sum(entry.goods for entry in actual)
 			charges = sum(entry.charges for entry in actual)
-			source = rules.SOURCE_ACTUAL
+			source = rules.SOURCE_ESTIMATE if late else rules.SOURCE_ACTUAL
 		else:
 			# the larger basis over all the item's parts, not the sum of its lines' larger figures
 			estimated = [
@@ -464,7 +485,7 @@ def _set_item_rows(
 			"frais": flt(charges, row.precision("frais")),
 			"source_cout": source,
 			"date_reception": max(received) if received else None,
-			"remarque": _remark(lines, actual, only_expected),
+			"remarque": _remark(lines, actual, only_expected, late),
 		}
 		values["cout_unitaire"] = rules.landed_unit_cost(
 			values["valeur_marchandises"],
