@@ -325,3 +325,45 @@ def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict
 	doc.set("prix", kept)
 	for idx, row in enumerate(kept, 1):
 		row.idx = idx
+
+
+def price_list_problem(price_list: str, company: str) -> str | None:
+	"""Why a price list cannot take the Dossier's suggested prices, in French; None when it can."""
+	values = frappe.db.get_value("Price List", price_list, ["currency", "selling", "enabled"], as_dict=True)
+	name = frappe.bold(price_list)
+	if not values:
+		return _("La liste de prix {0} n'existe pas.").format(name)
+	if not values.selling:
+		return _("La liste de prix {0} n'est pas une liste de vente.").format(name)
+	if not values.enabled:
+		return _("La liste de prix {0} est désactivée.").format(name)
+	currency = frappe.get_cached_value("Company", company, "default_currency")
+	if values.currency != currency:
+		return _(
+			"La liste de prix {0} est en {1} : choisissez une liste de prix en {2}, la devise de la société."
+		).format(name, values.currency, currency)
+	return None
+
+
+def check_pricing_inputs(doc) -> None:
+	"""On a user save: the settings defaults for a new Dossier, then the markup and the price list.
+
+	The list is checked when it is chosen or changed: a list disabled later does not block the
+	Dossier's other edits (the price update checks it again).
+	"""
+	before = None if doc.is_new() else doc.get_doc_before_save()
+	if doc.is_new():
+		if not flt(doc.get("taux_marge")):
+			doc.taux_marge = flt(frappe.get_single_value("Trade Import Settings", "taux_marge_defaut"))
+		if not doc.get("liste_prix"):
+			default = frappe.get_single_value("Trade Import Settings", "liste_prix_vente_defaut")
+			if default and not price_list_problem(default, doc.company):
+				doc.liste_prix = default
+	if flt(doc.get("taux_marge")) < 0:
+		frappe.throw(_("Le taux de marge ne peut pas être négatif."), title=_("Taux de marge"))
+	if doc.get("liste_prix") and (
+		not before or before.get("liste_prix") != doc.liste_prix or before.company != doc.company
+	):
+		problem = price_list_problem(doc.liste_prix, doc.company)
+		if problem:
+			frappe.throw(problem, title=_("Liste de prix"))

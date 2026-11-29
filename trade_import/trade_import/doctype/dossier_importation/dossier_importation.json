@@ -14,7 +14,7 @@
   "section_remarques", "remarques",
   "tab_articles", "articles", "section_receptions", "receptions", "section_totaux", "total_valeur_mad", "column_break_totaux", "total_poids_kg", "total_volume_m3",
   "tab_couts", "frais", "section_totaux_frais", "total_frais_estime", "total_frais_reel", "column_break_frais", "pourcentage_frais", "couts_finalises",
-  "tab_cout_revient", "prix"
+  "tab_cout_revient", "liste_prix", "column_break_prix", "taux_marge", "section_prix", "prix"
  ],
  "fields": [
   {"fieldname": "tab_expedition", "fieldtype": "Tab Break", "label": "Expédition"},
@@ -71,11 +71,15 @@
   {"fieldname": "pourcentage_frais", "fieldtype": "Percent", "label": "Frais / valeur des marchandises (%)", "read_only": 1},
   {"default": "0", "fieldname": "couts_finalises", "fieldtype": "Check", "hidden": 1, "label": "Coûts finalisés", "no_copy": 1, "read_only": 1},
   {"fieldname": "tab_cout_revient", "fieldtype": "Tab Break", "label": "Coût de revient"},
+  {"fieldname": "liste_prix", "fieldtype": "Link", "label": "Liste de prix de vente", "options": "Price List", "description": "Les prix actuels, les prix suggérés et la mise à jour portent sur cette liste, en devise de la société."},
+  {"fieldname": "column_break_prix", "fieldtype": "Column Break"},
+  {"fieldname": "taux_marge", "fieldtype": "Percent", "label": "Taux de marge (%)", "description": "Prix suggéré = coût de revient unitaire × (1 + taux / 100)."},
+  {"fieldname": "section_prix", "fieldtype": "Section Break", "label": "Coût de revient et prix par article"},
   {"fieldname": "prix", "fieldtype": "Table", "label": "Coût de revient par article", "options": "Dossier Importation Prix", "read_only": 1}
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-28 21:00:00",
+ "modified": "2026-11-29 18:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Dossier Importation",

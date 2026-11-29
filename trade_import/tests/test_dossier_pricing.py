@@ -820,3 +820,116 @@ class TestCostedItems(PricingTestCase):
 		self.assertEqual(self.costing(dossier), [(self.item_code, 105, 2835, 140, 28.333333, "Estimé")])
 		self.post_voucher(dossier)
 		self.assertEqual(self.costing(dossier), [(self.item_code, 105, 2835, 140, 28.333333, "Réel")])
+
+
+class PriceTestCase(PricingTestCase):
+	def setUp(self):
+		super().setUp()
+		self.addCleanup(frappe.clear_document_cache, "Trade Import Settings", "Trade Import Settings")
+
+	def price_list(self, name="_Test DI Vente", currency=None, selling=1, buying=0):
+		if not frappe.db.exists("Price List", name):
+			frappe.get_doc(
+				{
+					"doctype": "Price List",
+					"price_list_name": name,
+					"currency": currency or self.company_currency,
+					"selling": selling,
+					"buying": buying,
+					"enabled": 1,
+				}
+			).insert(ignore_permissions=True)
+		return name
+
+	def item_price(self, item_code, price_list, rate, **fields):
+		return frappe.get_doc(
+			{
+				"doctype": "Item Price",
+				"item_code": item_code,
+				"price_list": price_list,
+				"uom": frappe.db.get_value("Item", item_code, "stock_uom"),
+				"price_list_rate": rate,
+				**fields,
+			}
+		).insert(ignore_permissions=True)
+
+	def priced_groupage(self):
+		"""The worked example with a 25 % markup on the selling list, received and finalised."""
+		dossier = self.groupage()
+		dossier.liste_prix = self.price_list()
+		dossier.taux_marge = 25
+		dossier.save()
+		self.receive_groupage(dossier)
+		self.invoice_and_voucher(dossier)
+		return dossier
+
+	def prices_of(self, price_list, item_code):
+		return frappe.get_all(
+			"Item Price", filters={"price_list": price_list, "item_code": item_code}, pluck="price_list_rate"
+		)
+
+
+class TestPricingInputs(PriceTestCase):
+	def test_a_new_dossier_takes_the_settings_defaults(self):
+		selling = self.price_list()
+		frappe.db.set_single_value(
+			"Trade Import Settings", {"taux_marge_defaut": 25, "liste_prix_vente_defaut": selling}
+		)
+		frappe.clear_document_cache("Trade Import Settings", "Trade Import Settings")
+		new = self.dossier()
+		self.assertEqual((flt(new.taux_marge), new.liste_prix), (25, selling))
+		self.assertEqual(flt(self.dossier(taux_marge=10).taux_marge), 10)  # a typed rate is kept
+
+	def test_a_default_list_in_another_currency_is_not_applied(self):
+		foreign = self.price_list("_Test DI Vente EUR", currency="EUR")
+		frappe.db.set_single_value("Trade Import Settings", "liste_prix_vente_defaut", foreign)
+		frappe.clear_document_cache("Trade Import Settings", "Trade Import Settings")
+		self.assertFalse(self.dossier().liste_prix)
+
+	def test_a_list_in_another_currency_is_refused(self):
+		dossier = self.groupage()
+		dossier.liste_prix = self.price_list("_Test DI Vente EUR", currency="EUR")
+		with self.assertRaisesRegex(frappe.ValidationError, "devise de la société"):
+			dossier.save()
+
+	def test_a_buying_list_is_refused(self):
+		dossier = self.groupage()
+		dossier.liste_prix = self.price_list("_Test DI Achat", selling=0, buying=1)
+		with self.assertRaisesRegex(frappe.ValidationError, "liste de vente"):
+			dossier.save()
+
+	def test_a_disabled_list_is_refused(self):
+		dossier = self.groupage()
+		dossier.liste_prix = self.price_list()
+		frappe.db.set_value("Price List", dossier.liste_prix, "enabled", 0)
+		with self.assertRaisesRegex(frappe.ValidationError, "désactivée"):
+			dossier.save()
+
+	def test_a_list_disabled_later_does_not_block_the_other_edits(self):
+		dossier = self.groupage()
+		dossier.liste_prix = self.price_list()
+		dossier.save()
+		frappe.db.set_value("Price List", dossier.liste_prix, "enabled", 0)
+		dossier.reload()
+		dossier.remarques = "Arrivée retardée"
+		dossier.save()
+		self.assertEqual(
+			frappe.db.get_value("Dossier Importation", dossier.name, "remarques"), "Arrivée retardée"
+		)
+
+	def test_a_negative_markup_is_refused(self):
+		dossier = self.groupage()
+		dossier.taux_marge = -5
+		with self.assertRaisesRegex(frappe.ValidationError, "négatif"):
+			dossier.save()
+
+	def test_the_settings_refuse_a_negative_markup_or_a_buying_list(self):
+		# validate() alone: saving the settings would also create payable accounts (on_update)
+		settings = frappe.get_single("Trade Import Settings")
+		settings.taux_marge_defaut = -1
+		with self.assertRaisesRegex(frappe.ValidationError, "négatif"):
+			settings.validate()
+		settings.taux_marge_defaut = 25
+		settings.liste_prix_vente_defaut = self.price_list("_Test DI Achat", selling=0, buying=1)
+		with self.assertRaisesRegex(frappe.ValidationError, "liste de vente"):
+			settings.validate()

@@ -11,6 +11,7 @@ class DossierImportation(Document):
 			# A user save (form or REST API): what the server computes comes from the saved Dossier.
 			lines.keep_server_state(self)
 			costs.keep_cost_amounts(self)
+			pricing.check_pricing_inputs(self)
 		lines.check_lines(self)
 		lines.prepare_lines(self)
 		lines.set_totals(self)
