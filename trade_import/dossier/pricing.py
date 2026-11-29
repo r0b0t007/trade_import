@@ -52,6 +52,9 @@ def prepare_costing(doc) -> None:
 			else 0
 		)
 		mine = [entry for entry in posted if entry.purchase_order_item == row.purchase_order_item]
+		if not all(entry.covered for entry in mine):
+			# a lot not covered by every voucher has not got every cost: no figure that reads as final
+			mine = []
 		row.part_frais_reelle = flt(sum(entry.charges for entry in mine), row.precision("part_frais_reelle"))
 		row.cout_revient_reel = (
 			rules.landed_unit_cost(
@@ -205,20 +208,20 @@ def _posted_rows(doc) -> list[frappe._dict]:
 	return posted
 
 
-def _nothing_pending(doc) -> bool:
+def _nothing_pending(doc, expected_costs: bool = True) -> bool:
 	"""No cost line of the Dossier is pending.
 
 	A line is pending when its actual amount is not posted in full (`montant_reel` differs from
 	`montant_comptabilise` at the field precision), or when it expects a cost (an estimate above
 	zero) that is not invoiced yet. To drop an expected cost that will never come, the user sets its
-	estimate to zero.
+	estimate to zero. With `expected_costs` False, an expected cost does not count as pending.
 	"""
 	for line in doc.get("frais") or []:
 		precision = line.precision("montant_reel")
 		actual = flt(line.montant_reel, precision)
 		if actual != flt(line.montant_comptabilise, precision):
 			return False
-		if not actual and flt(line.montant_estime, line.precision("montant_estime")) > 0:
+		if expected_costs and not actual and flt(line.montant_estime, line.precision("montant_estime")) > 0:
 			return False
 	return True
 
@@ -238,13 +241,28 @@ def _is_complete(lines: list, posted: list[frappe._dict], nothing_pending: bool)
 	return all(entry.covered for entry in posted)
 
 
+def _remark(lines: list, posted: list[frappe._dict], only_expected: bool) -> str | None:
+	"""Why an item stays "Estimé", when the user can act on it; None otherwise.
+
+	A received row not covered by every voucher of the Dossier: only one voucher spreading every
+	cost over every row values that lot right. Else, when the expected costs not invoiced yet are
+	all that keeps the item from "Réel": zero the estimate of a cost that will not come.
+	"""
+	if any(not entry.covered for entry in posted):
+		return _(
+			"Un lot reçu après le bon de coût d'achat n'a pas reçu tous les frais : annulez les bons et finalisez à nouveau."
+		)
+	if only_expected and _is_complete(lines, posted, True):
+		return _("Un frais estimé n'a pas encore de facture : mettez son estimation à 0 s'il ne viendra pas.")
+	return None
+
+
 def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict]) -> None:
 	"""One costing row per costed item, updated in place (keyed by item); a row of no costed item is dropped.
 
 	The actual from `posted` when it is complete, else the sums of its lines' estimate. A row whose
 	figures did not change is left as it is, so a save without change writes no new Version. An item
-	with a received row not covered by every voucher of the Dossier gets a hint (`remarque`): only
-	one voucher spreading every cost over every row values that lot right.
+	held on its estimate by something the user can fix gets a hint (`remarque`, see `_remark`).
 	"""
 	codes = list(dict.fromkeys(row.item_code for row in doc.articles if row.item_code in costed))
 	items = (
@@ -272,6 +290,8 @@ def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict
 		else {}
 	)
 	nothing_pending = _nothing_pending(doc)
+	# only expected costs not invoiced yet are pending: an item they alone hold gets a hint
+	only_expected = not nothing_pending and _nothing_pending(doc, expected_costs=False)
 	existing: dict[str, object] = {}
 	for row in doc.get("prix") or []:
 		existing.setdefault(row.item_code, row)  # a second or hand-added row of an item is dropped
@@ -307,11 +327,7 @@ def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict
 			"frais": flt(charges, row.precision("frais")),
 			"source_cout": source,
 			"date_reception": max(received) if received else None,
-			"remarque": _(
-				"Un lot reçu après le bon de coût d'achat n'a pas reçu tous les frais : annulez les bons et finalisez à nouveau."
-			)
-			if any(not entry.covered for entry in actual)
-			else None,
+			"remarque": _remark(lines, actual, only_expected),
 		}
 		values["cout_unitaire"] = rules.landed_unit_cost(
 			values["valeur_marchandises"],

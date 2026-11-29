@@ -161,14 +161,18 @@ class PricingTestCase(CostTestCase):
 		return receipt
 
 	def manual_voucher(self, receipt, amount):
-		"""A Landed Cost Voucher made by hand, outside any Dossier, for `amount` by value on `receipt`."""
+		"""A Landed Cost Voucher made by hand, outside any Dossier, for `amount` by value on `receipt`.
+
+		`receipt` is one receipt name or a list of them.
+		"""
 		voucher = frappe.new_doc("Landed Cost Voucher")
 		voucher.company = self.company
 		voucher.posting_date = nowdate()
 		voucher.distribute_charges_based_on = "Amount"
-		voucher.append(
-			"purchase_receipts", {"receipt_document_type": "Purchase Receipt", "receipt_document": receipt}
-		)
+		for name in [receipt] if isinstance(receipt, str) else receipt:
+			voucher.append(
+				"purchase_receipts", {"receipt_document_type": "Purchase Receipt", "receipt_document": name}
+			)
 		voucher.get_items_from_purchase_receipts()
 		voucher.append(
 			"taxes",
@@ -462,6 +466,58 @@ class TestActualRule(PricingTestCase):
 			],
 		)
 
+	def test_a_line_with_a_lot_not_covered_shows_no_actual_figures(self):
+		dossier = self.receive_groupage(self.groupage(ordered_a=150))
+		self.invoice_and_voucher(dossier)
+		a = self.line(dossier, self.item_code)
+		self.assertEqual((flt(a.part_frais_reelle), flt(a.cout_revient_reel)), (377, 31.47))
+		a.qty = 150
+		dossier.save()
+		(third,) = api.create_receipts(dossier.name)
+		frappe.get_doc("Purchase Receipt", third).submit()
+		dossier.reload()
+		# the third lot got none of the first voucher's costs: A's line shows no actual figures
+		a, b = self.line(dossier, self.item_code), self.line(dossier, ITEM_B)
+		self.assertEqual((flt(a.part_frais_reelle), flt(a.cout_revient_reel)), (0, 0))
+		self.assertEqual((flt(b.part_frais_reelle), flt(b.cout_revient_reel)), (94, 63.40))
+
+	def test_an_expected_cost_alone_holding_the_items_says_so(self):
+		dossier = self.groupage()
+		dossier.append("frais", {"type_frais": "Assurance", "montant_estime": 30})
+		dossier.save()
+		dossier = self.receive_groupage(dossier)
+		self.assertEqual([row.get("remarque") for row in dossier.prix], [None, None])  # no voucher yet
+		self.invoice_and_voucher(dossier)  # freight and duties posted, insurance expected
+		hint = "Un frais estimé n'a pas encore de facture : mettez son estimation à 0 s'il ne viendra pas."
+		self.assertEqual([row.get("remarque") for row in dossier.prix], [hint, hint])
+		self.cost_invoice(dossier, ("Assurance", 30))  # invoiced, not posted yet: another reason
+		dossier.reload()
+		self.assertEqual([row.get("remarque") for row in dossier.prix], [None, None])
+		self.post_voucher(dossier)
+		self.assertEqual(
+			[(row.source_cout, row.get("remarque")) for row in dossier.prix], [("Réel", None)] * 2
+		)
+
+	def test_the_late_lot_hint_is_kept_next_to_the_expected_cost_hint(self):
+		dossier = self.groupage(ordered_a=150)
+		dossier.append("frais", {"type_frais": "Assurance", "montant_estime": 30})
+		dossier.save()
+		dossier = self.receive_groupage(dossier)
+		self.invoice_and_voucher(dossier)
+		self.line(dossier, self.item_code).qty = 150
+		dossier.save()
+		(third,) = api.create_receipts(dossier.name)
+		frappe.get_doc("Purchase Receipt", third).submit()
+		dossier.reload()
+		late = "Un lot reçu après le bon de coût d'achat n'a pas reçu tous les frais : annulez les bons et finalisez à nouveau."
+		expected = (
+			"Un frais estimé n'a pas encore de facture : mettez son estimation à 0 s'il ne viendra pas."
+		)
+		self.assertEqual(
+			[(row.item_code, row.get("remarque")) for row in dossier.prix],
+			[(self.item_code, late), (ITEM_B, expected)],
+		)
+
 	def test_a_lot_not_covered_by_every_voucher_shows_how_to_fix_it(self):
 		dossier = self.receive_groupage(self.groupage(ordered_a=150))
 		self.invoice_and_voucher(dossier)
@@ -537,7 +593,12 @@ class TestOtherVouchers(PricingTestCase):
 	def test_a_voucher_outside_the_dossier_before_its_own_leaves_the_estimate(self):
 		dossier = self.receive_groupage(self.groupage())
 		self.cost_invoice(dossier, ("Fret international", 140), ("Droits de douane", 331))
-		self.manual_voucher(self.lot(dossier, 60), 100)
+		# on every receipt row of the Dossier: counting it as covering would make the rows "Réel"
+		voucher = self.manual_voucher(sorted({row.purchase_receipt for row in dossier.receptions}), 100)
+		self.assertEqual(
+			sorted(row.purchase_receipt_item for row in voucher.items),
+			sorted(row.purchase_receipt_item for row in dossier.receptions),
+		)
 		dossier.reload()
 		# no voucher of the Dossier lists any row yet: the estimate of test_invoiced_amounts...
 		self.assertEqual(
@@ -655,6 +716,8 @@ class TestRefreshes(PricingTestCase):
 		)
 
 	def test_a_rejected_quantity_leaves_the_accepted_figures(self):
+		# both settings: Buying Settings clears the valuation of rejected material unless it is billed
+		self.set_single("Buying Settings", "bill_for_rejected_quantity_in_purchase_invoice", 1)
 		self.set_single("Buying Settings", "set_valuation_rate_for_rejected_materials", 1)
 		self.set_single("Stock Settings", "over_delivery_receipt_allowance", 10)
 		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg"})
