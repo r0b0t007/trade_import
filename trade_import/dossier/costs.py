@@ -203,8 +203,9 @@ def refresh_costs(dossier: str, ignore_document: str | None = None) -> None:
 	A cost type with an invoice but no line on the Dossier gets a line with the type's default
 	method. `couts_finalises` is set when a voucher is submitted and no cost invoice or cash entry is
 	left unclaimed. The save sets `from_linked_document`, which skips the user guards on the item lines.
+	The Dossier row is locked first, as in `create_voucher` and `voucher_validate`.
 	"""
-	doc = frappe.get_doc("Dossier Importation", dossier)
+	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
 	cost_lines = _cost_lines(dossier, ignore_document)
 	actual: dict[str, float] = {}
 	posted: dict[str, float] = {}
@@ -819,9 +820,48 @@ def voucher_before_cancel(doc, method=None) -> None:
 		)
 
 
-def _refresh_after_voucher(doc) -> None:
+def _dossiers_of_voucher(doc) -> list[str]:
+	"""The Dossiers whose figures a voucher changes: its own, or those of the receipt rows it lists.
+
+	A voucher made outside the Dossier flow (no `dossier_importation`) on a receipt row of a Dossier
+	changes that row's valuation too. One query by primary keys finds them; a voucher on no Dossier
+	receipt finds none.
+	"""
 	if doc.get("dossier_importation"):
-		refresh_costs(doc.dossier_importation)
+		return [doc.dossier_importation]
+	rows = list(
+		{row.purchase_receipt_item for row in doc.get("items") or [] if row.get("purchase_receipt_item")}
+	)
+	if not rows:
+		return []
+	item = frappe.qb.DocType("Purchase Receipt Item")
+	receipt = frappe.qb.DocType("Purchase Receipt")
+	return sorted(
+		set(
+			frappe.qb.from_(item)
+			.join(receipt)
+			.on(item.parent == receipt.name)
+			.select(receipt.dossier_importation)
+			.distinct()
+			.where(
+				item.name.isin(rows)
+				& receipt.dossier_importation.isnotnull()
+				& (receipt.dossier_importation != "")
+			)
+			.run(pluck=True)
+		)
+	)
+
+
+def _refresh_after_voucher(doc) -> None:
+	"""Any submitted or cancelled voucher refreshes the Dossiers whose rows it values.
+
+	The charges of a voucher made outside the Dossier are in the rows' valuation (the actual cost),
+	but such a voucher is not one of the Dossier's: a row is covered only by the Dossier's own
+	vouchers (`pricing._posted_rows`).
+	"""
+	for dossier in _dossiers_of_voucher(doc):
+		refresh_costs(dossier)
 
 
 def voucher_on_submit(doc, method=None) -> None:

@@ -103,8 +103,12 @@ def goods_invoice_on_change(doc, method=None) -> None:
 	them, without saving the receipt: no receipt event reaches the Dossier, so its landed cost per
 	item would stay on the old value. Lines billed through the order (no receipt on the line) are
 	found by their order line. A cost invoice's own Dossier is refreshed by `costs.invoice_on_submit`.
+	With the setting off, ERPNext changes nothing on the receipts (`update_billing_percentage`), so
+	there is nothing to refresh.
 	"""
 	if doc.get("update_stock"):
+		return
+	if not frappe.db.get_single_value("Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate"):
 		return
 	receipt_names = list({row.purchase_receipt for row in doc.items if row.get("purchase_receipt")})
 	order_lines = list(

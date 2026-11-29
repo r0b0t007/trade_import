@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import frappe
 from frappe.utils import add_days, flt, nowdate
 
@@ -99,6 +101,90 @@ class PricingTestCase(CostTestCase):
 			)
 			for row in dossier.prix
 		]
+
+	def lot(self, dossier, qty, item_code=None):
+		"""The receipt of the received row of `item_code` (A by default) for `qty`."""
+		item_code = item_code or self.item_code
+		return next(
+			row.purchase_receipt
+			for row in dossier.receptions
+			if row.item_code == item_code and flt(row.qty) == qty
+		)
+
+	def eur_payable(self):
+		"""ERPNext wants a payable account in the invoice currency."""
+		name = "_Test DI Creditors EUR - " + frappe.get_cached_value("Company", self.company, "abbr")
+		if not frappe.db.exists("Account", name):
+			frappe.get_doc(
+				{
+					"doctype": "Account",
+					"account_name": "_Test DI Creditors EUR",
+					"parent_account": frappe.db.get_value(
+						"Account", {"company": self.company, "root_type": "Liability", "is_group": 1}, "name"
+					),
+					"company": self.company,
+					"account_type": "Payable",
+					"account_currency": "EUR",
+				}
+			).insert(ignore_permissions=True)
+		self.addCleanup(frappe.clear_document_cache, "Account", name)
+		return name
+
+	def goods_invoice(self, receipt=None, order=None, conversion_rate=11.5, submit=True):
+		"""The supplier's goods invoice, made from a receipt or from an order, at another rate."""
+		if receipt:
+			from erpnext.stock.doctype.purchase_receipt.purchase_receipt import make_purchase_invoice
+
+			invoice = make_purchase_invoice(receipt)
+		else:
+			from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_invoice
+
+			invoice = make_purchase_invoice(order)
+		invoice.bill_no = "_TEST-DI-GOODS"
+		invoice.credit_to = self.eur_payable()
+		invoice.conversion_rate = conversion_rate
+		invoice.insert()
+		if submit:
+			invoice.submit()
+		return invoice
+
+	def receipt_outside_any_dossier(self):
+		"""A submitted receipt of B (10 x 5 EUR at 10.8) whose order is in no Dossier."""
+		from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
+
+		order = make_order(self.supplier_a, "EUR", 10.8, 10, 5.0, ITEM_B, self.warehouse, self.company)
+		receipt = make_purchase_receipt(order.name)
+		receipt.insert()
+		receipt.submit()
+		self.assertFalse(receipt.get("dossier_importation"))
+		return receipt
+
+	def manual_voucher(self, receipt, amount):
+		"""A Landed Cost Voucher made by hand, outside any Dossier, for `amount` by value on `receipt`."""
+		voucher = frappe.new_doc("Landed Cost Voucher")
+		voucher.company = self.company
+		voucher.posting_date = nowdate()
+		voucher.distribute_charges_based_on = "Amount"
+		voucher.append(
+			"purchase_receipts", {"receipt_document_type": "Purchase Receipt", "receipt_document": receipt}
+		)
+		voucher.get_items_from_purchase_receipts()
+		voucher.append(
+			"taxes",
+			{
+				"description": "Manutention",
+				"expense_account": frappe.get_cached_value(
+					"Company", self.company, "default_expense_account"
+				),
+				"account_currency": self.company_currency,
+				"exchange_rate": 1,
+				"amount": amount,
+				"base_amount": amount,
+			},
+		)
+		voucher.insert()
+		voucher.submit()
+		return voucher
 
 	def set_single(self, doctype, field, value):
 		"""A setting changed for one test (no commit), with the cache cleared both ways."""
@@ -416,34 +502,47 @@ class TestActualRule(PricingTestCase):
 		)
 
 
+class TestOtherVouchers(PricingTestCase):
+	def test_a_voucher_outside_the_dossier_refreshes_its_costing(self):
+		dossier = self.receive_groupage(self.groupage())
+		self.invoice_and_voucher(dossier)
+		voucher = self.manual_voucher(self.lot(dossier, 60), 100)
+		dossier.reload()  # no save by hand
+		# lot 1: 165 + 100; A: (2770 + 477) / 100. Every row is still listed by every voucher of the
+		# Dossier and nothing is pending, so A stays "Réel"
+		self.assertEqual(
+			self.costing(dossier),
+			[(self.item_code, 100, 2770, 477, 32.47, "Réel"), (ITEM_B, 10, 540, 94, 63.40, "Réel")],
+		)
+		voucher.cancel()
+		dossier.reload()
+		self.assertEqual(self.costing(dossier)[0], (self.item_code, 100, 2770, 377, 31.47, "Réel"))
+
+	def test_a_voucher_outside_the_dossier_before_its_own_leaves_the_estimate(self):
+		dossier = self.receive_groupage(self.groupage())
+		self.cost_invoice(dossier, ("Fret international", 140), ("Droits de douane", 331))
+		self.manual_voucher(self.lot(dossier, 60), 100)
+		dossier.reload()
+		# no voucher of the Dossier lists any row yet: the estimate of test_invoiced_amounts...
+		self.assertEqual(
+			[(row.source_cout, flt(row.cout_unitaire)) for row in dossier.prix],
+			[("Estimé", 31.47), ("Estimé", 63.40)],
+		)
+
+	def test_a_voucher_on_a_receipt_of_no_dossier_saves_no_dossier(self):
+		receipt = self.receipt_outside_any_dossier()
+		with patch.object(costs, "refresh_costs") as refresh:
+			self.manual_voucher(receipt.name, 50)
+		refresh.assert_not_called()
+
+
 class TestGoodsInvoice(PricingTestCase):
 	def test_a_goods_invoice_at_another_rate_updates_the_unit_cost(self):
-		from erpnext.stock.doctype.purchase_receipt.purchase_receipt import make_purchase_invoice
-
 		self.set_single("Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate", 1)
 		dossier = self.receive_groupage(self.groupage())
 		self.invoice_and_voucher(dossier)
-		lot_1 = next(row.purchase_receipt for row in dossier.receptions if flt(row.qty) == 60)
-		# ERPNext wants a payable account in the invoice currency
-		payable = frappe.get_doc(
-			{
-				"doctype": "Account",
-				"account_name": "_Test DI Creditors EUR",
-				"parent_account": frappe.db.get_value(
-					"Account", {"company": self.company, "root_type": "Liability", "is_group": 1}, "name"
-				),
-				"company": self.company,
-				"account_type": "Payable",
-				"account_currency": "EUR",
-			}
-		).insert(ignore_permissions=True)
-		self.addCleanup(frappe.clear_document_cache, "Account", payable.name)
-		invoice = make_purchase_invoice(lot_1)
-		invoice.bill_no = "_TEST-DI-GOODS"
-		invoice.credit_to = payable.name
-		invoice.conversion_rate = 11.5  # 60 x 2.5 EUR = 1725, 75 more than the receipt's 1650
-		invoice.insert()
-		invoice.submit()
+		# 60 x 2.5 EUR at 11.5 = 1725, 75 more than the receipt's 1650
+		invoice = self.goods_invoice(receipt=self.lot(dossier, 60))
 		dossier.reload()  # no save by hand
 		# lot 1: (1650 + 75 + 225) / 60 = 32.50; A: (1950 + 1272) / 100
 		self.assertEqual(self.costing(dossier)[0], (self.item_code, 100, 2845, 377, 32.22, "Réel"))
@@ -451,6 +550,126 @@ class TestGoodsInvoice(PricingTestCase):
 		invoice.cancel()
 		dossier.reload()
 		self.assertEqual(self.costing(dossier)[0], (self.item_code, 100, 2770, 377, 31.47, "Réel"))
+
+	def test_a_goods_invoice_made_from_the_order_refreshes_the_dossier(self):
+		self.set_single("Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate", 1)
+		dossier = self.receive_groupage(self.groupage())
+		self.invoice_and_voucher(dossier)
+		# order lines only (no receipt line): 100 x 2.5 EUR at 11.5 = 2875, spread over the lots by
+		# quantity: 1725 for lot 1 (75 more) and 1150 for lot 2 (30 more)
+		invoice = self.goods_invoice(order=self.line(dossier, self.item_code).purchase_order)
+		self.assertFalse(any(row.get("pr_detail") for row in invoice.items))
+		dossier.reload()
+		self.assertEqual(self.costing(dossier)[0], (self.item_code, 100, 2875, 377, 32.52, "Réel"))
+
+	def test_a_goods_invoice_with_the_invoice_rate_setting_off_saves_no_dossier(self):
+		self.set_single("Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate", 0)
+		dossier = self.receive_groupage(self.groupage())
+		self.invoice_and_voucher(dossier)
+		invoice = self.goods_invoice(receipt=self.lot(dossier, 60), submit=False)
+		with patch.object(costs, "refresh_costs") as refresh:
+			invoice.submit()
+		refresh.assert_not_called()
+		dossier.reload()
+		self.assertEqual(self.costing(dossier)[0], (self.item_code, 100, 2770, 377, 31.47, "Réel"))
+
+	def test_a_goods_invoice_for_a_receipt_of_no_dossier_saves_no_dossier(self):
+		self.set_single("Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate", 1)
+		receipt = self.receipt_outside_any_dossier()
+		invoice = self.goods_invoice(receipt=receipt.name, submit=False)
+		with patch.object(costs, "refresh_costs") as refresh:
+			invoice.submit()
+		refresh.assert_not_called()
+
+	def test_a_goods_invoice_on_a_closed_dossier_refreshes_its_figures(self):
+		self.set_single("Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate", 1)
+		dossier = self.receive_groupage(self.groupage())
+		self.invoice_and_voucher(dossier)
+		api.close_dossier(dossier.name)
+		self.goods_invoice(receipt=self.lot(dossier, 60))
+		dossier.reload()
+		self.assertEqual(dossier.status, "Clôturé")
+		self.assertEqual(self.costing(dossier)[0], (self.item_code, 100, 2845, 377, 32.22, "Réel"))
+
+
+class TestRefreshes(PricingTestCase):
+	def test_refreshing_the_costs_locks_the_dossier(self):
+		dossier = self.received_dossier()
+		real_get_doc = frappe.get_doc
+		loads = []
+
+		def spy(*args, **kwargs):
+			if args[:1] == ("Dossier Importation",):
+				loads.append((args[1], bool(kwargs.get("for_update"))))
+			return real_get_doc(*args, **kwargs)
+
+		with patch.object(frappe, "get_doc", spy):
+			costs.refresh_costs(dossier.name)
+		# the first load takes the row lock (the save's own reload of the saved version comes after)
+		self.assertEqual(loads[0], (dossier.name, True))
+
+	def test_a_voucher_cancelled_amended_and_submitted_again_gives_the_same_figures(self):
+		dossier = self.receive_groupage(self.groupage())
+		voucher = self.invoice_and_voucher(dossier)
+		voucher.cancel()
+		amended = frappe.copy_doc(voucher)
+		amended.docstatus = 0
+		amended.amended_from = voucher.name
+		amended.insert()
+		amended.submit()
+		dossier.reload()
+		self.assertEqual(
+			self.costing(dossier),
+			[(self.item_code, 100, 2770, 377, 31.47, "Réel"), (ITEM_B, 10, 540, 94, 63.40, "Réel")],
+		)
+
+	def test_cancelling_a_receipt_refreshes_the_costing(self):
+		dossier = self.receive_groupage(self.groupage())
+		self.cost_invoice(dossier, ("Fret international", 140), ("Droits de douane", 331))
+		frappe.get_doc("Purchase Receipt", self.lot(dossier, 40)).cancel()
+		dossier.reload()
+		# A: lot 1 (1650) and 40 still to come at lot 1's rate (1100); freight 100 / 40 by weight,
+		# duties 331 by value 2750 / 540 -> 276.67 / 54.33
+		self.assertEqual(
+			self.costing(dossier),
+			[
+				(self.item_code, 100, 2750, 376.67, 31.2667, "Estimé"),
+				(ITEM_B, 10, 540, 94.33, 63.433, "Estimé"),
+			],
+		)
+
+	def test_a_rejected_quantity_leaves_the_accepted_figures(self):
+		self.set_single("Buying Settings", "set_valuation_rate_for_rejected_materials", 1)
+		self.set_single("Stock Settings", "over_delivery_receipt_allowance", 10)
+		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg"})
+		abbr = frappe.get_cached_value("Company", self.company, "abbr")
+		rejected = f"_Test DI Rejected - {abbr}"
+		if not frappe.db.exists("Warehouse", rejected):
+			frappe.get_doc(
+				{"doctype": "Warehouse", "warehouse_name": "_Test DI Rejected", "company": self.company}
+			).insert(ignore_permissions=True)
+		order = self.order()  # 100 x 2.5 EUR at 10.8 = 2700
+		dossier = self.dossier()
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
+		receipt.items[0].rejected_qty = 10
+		receipt.items[0].received_qty = 110
+		receipt.items[0].rejected_warehouse = rejected
+		receipt.save()
+		receipt.submit()
+		dossier.reload()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		self.post_voucher(dossier)
+		# a receipt bills its accepted quantity only: its net amount, its own charges and the voucher's
+		# share are all on the 100 accepted units, valued at (2700 + 400) / 100
+		self.assertEqual(self.costing(dossier), [(self.item_code, 100, 2700, 400, 31.0, "Réel")])
+		row = frappe.db.get_value(
+			"Purchase Receipt Item",
+			dossier.receptions[0].purchase_receipt_item,
+			["valuation_rate", "stock_qty"],
+			as_dict=True,
+		)
+		self.assertEqual(flt(flt(row.valuation_rate) * flt(row.stock_qty), 2), 3100)
 
 
 class TestPrecisionAndRows(PricingTestCase):
