@@ -2290,7 +2290,7 @@ class TestReopen(CostTestCase):
 			filters={
 				"reference_doctype": "Dossier Importation",
 				"reference_name": dossier.name,
-				"comment_type": "Comment",
+				"comment_type": "Info",
 			},
 			pluck="content",
 		)
@@ -2306,6 +2306,18 @@ class TestReopen(CostTestCase):
 		comments = self.comments(dossier)
 		self.assertEqual(len(comments), 1)
 		self.assertIn("Dossier rouvert. Motif : Redressement des droits de douane", comments[0])
+
+	def test_the_reason_is_logged_as_an_info_comment_its_author_cannot_edit(self):
+		dossier = self.closed_dossier()
+		api.reopen_dossier(dossier.name, "Redressement des droits de douane")
+		comments = frappe.get_all(
+			"Comment",
+			filters={"reference_doctype": "Dossier Importation", "reference_name": dossier.name},
+			fields=["comment_type", "content"],
+		)
+		reopened = [row for row in comments if "Dossier rouvert" in (row.content or "")]
+		# an Info comment is a timeline entry: the form offers no edit of it, unlike a user comment
+		self.assertEqual([row.comment_type for row in reopened], ["Info"])
 
 	def test_a_late_cost_is_accepted_after_reopening(self):
 		dossier = self.closed_dossier()

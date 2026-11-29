@@ -111,10 +111,10 @@ The steps are: Brouillon → Commandé → En transit → En dédouanement → R
 | Coûts finalisés | Computed: every line is received, a Landed Cost Voucher is submitted, and no cost invoice is left unclaimed. |
 | Clôturé | Set by the "Clôturer le dossier" button. Allowed only from "Coûts finalisés", with no linked document left in draft. |
 
-- A "Clôturé" Dossier can be reopened with "Rouvrir le dossier" (see Permissions). A reason is required (500 characters at most) and is logged as a comment on the Dossier. The status is then computed again.
+- A "Clôturé" Dossier can be reopened with "Rouvrir le dossier" (see Permissions). A reason is required (500 characters at most) and is logged as an "Info" comment on the Dossier, a timeline entry the form offers no edit of; the status change is in the Version. The status is then computed again.
 - The status is computed on save from the dates and the linked documents.
 - Except for "Clôturé", the status is always computed, so nothing is moved by hand. A closed Dossier keeps its status.
-- The server owns what it computes. A user save (form or REST API) takes the status, "Coûts finalisés", the Reception rows, the received figures of the Article rows, and the actual and posted amounts of the cost lines from the saved Dossier. Only the receipts, invoices, vouchers, cash entries and "Clôturer le dossier" change them. A closed Dossier refuses any user save. A cost line with an actual or posted amount, and a received Article row, cannot be removed.
+- The server owns what it computes. A user save (form or REST API) takes the status, "Coûts finalisés", the Reception rows, the received figures of the Article rows, and the actual and posted amounts of the cost lines from the saved Dossier. Only the receipts, invoices, vouchers, cash entries, "Clôturer le dossier", "Rouvrir le dossier" and the price update ("Mettre à jour la liste de prix", which saves the Dossier to show the new current prices) change them. A new Article row takes its order figures (item, unit, currency, rate, exchange rate, conversion factor, supplier, item name, order) from its purchase order line, whatever the save sent. A closed Dossier refuses any user save. A cost line with an actual or posted amount, and a received Article row, cannot be removed.
 - Cancelling a linked Landed Cost Voucher, or submitting a late cost invoice, sends the status back to "Réceptionné".
 
 ## Flows
@@ -142,6 +142,8 @@ The steps are: Brouillon → Commandé → En transit → En dédouanement → R
 - The supplier's goods invoice can carry the Dossier link for reference. Its lines have no cost type, so it does not count as a cost.
 
 ### 4. Finaliser les coûts
+
+**Who:** a user with write on the Dossier who is an import manager or may create a Landed Cost Voucher (see Permissions). The button shows only to them.
 
 **Allowed when:**
 - every line is received. A line may be received in several receipts. When less was shipped than ordered, the user lowers the line quantity to what was shipped first; the rest of the order line stays open for another Dossier;
@@ -173,24 +175,28 @@ A late invoice gets its own voucher: a later run takes only the invoices not yet
   - it never runs on its own;
   - a list that holds one price for every unit of an item is refused;
   - it rewrites only the open-ended stock-unit price in force today. A promotion in force is never ended: the new price starts the day after it ends. Dated prices that win over the new one are reported in the dialog ("Prix à vérifier").
-- **Who:** an import manager, or a user who may create and write Item Price. Only an import manager writes Item Price with elevated rights (`ignore_permissions`).
+- **The dialog builds from the stored figures:** the server returns the stored `prix` rows (item, stock unit, source, unit cost, suggested price, hint), the current prices and the warnings, and the Dossier's `modified`. The update refuses when the Dossier changed since the dialog opened ("Le coût de revient a changé depuis l'ouverture : rouvrez la fenêtre."), so a price is never written from a stale costing.
+- **Who:** an import manager, or a user who may create and write Item Price, updates prices. Only an import manager writes Item Price with elevated rights (`ignore_permissions`). Anyone who can read the Dossier can open the dialog's figures: the current prices are on the form already.
 
 ## Landed cost per item
 
 All amounts are in the company currency.
 
-**Estimate** (always computed, used until a voucher of the Dossier is submitted):
+**Estimate** (always computed, used until the item is complete, see below). It never falls below what is already in stock:
 
-- Each cost line is spread over the stock Article rows with the split engine, using the best known amount: `montant_reel` when it is not zero, else `montant_estime`.
-- Value, quantity, weight and volume split on that field. Percentage and manual splits are keyed by received rows, so the estimate splits them by value. Any split error also falls back to value, and a line that still cannot be split is skipped. An estimate never blocks a save.
-- `cout_revient_estime` = (`valeur_mad` + `part_frais_estimee`) / `stock_qty`.
+- each received row starts from its posted value as ERPNext holds it today, `valuation_rate` × `stock_qty`: the goods, the receipt's own valuation charges, the goods invoice difference and every submitted voucher, one made outside the Dossier included;
+- the part of an Article row not received yet starts from its order value (`valeur_mad` less the received rows), with its share of the row's weight and volume;
+- each then takes its share of what the Dossier has not posted yet: for each cost line, its best known amount (`montant_reel` when it is not zero, else `montant_estime`) less `montant_comptabilise`, below zero after a credit note not posted yet;
+- that amount is split as the voucher splits it: the line's method over the rows above (value = the receipt's `base_net_amount`, quantity, weight, volume), a percentage or manual split included when every row is received. Any split error falls back to value, and a line that still cannot be split is skipped. An estimate never blocks a save;
+- per item line and per item: Σ of the above / Σ stock qty, 6 decimals. `part_frais_estimee` is everything above the goods value (charges already in stock plus the shares).
+
+Before any voucher this is the receipt value, its own charges, the invoice difference and the full split of the costs. A voucher that posts the amounts not posted yet gives the same figure, now "Réel".
 
 **Actual** (once a Landed Cost Voucher of the Dossier is submitted), per received row from its Purchase Receipt Item:
 
-- goods = `base_net_amount` + `amount_difference_with_purchase_invoice`;
 - charges = `item_tax_amount` + `landed_cost_voucher_amount`;
-- goods + charges = `valuation_rate` × `stock_qty`, what ERPNext posted into stock;
-- `cout_revient_reel` = Σ (goods + charges) / Σ `stock_qty`.
+- goods = `valuation_rate` × `stock_qty` − charges (the receipt's `base_net_amount` plus the goods invoice difference);
+- `cout_revient_reel` = Σ (goods + charges) / Σ `stock_qty`: what ERPNext posted into stock. It stays empty on an item line while a lot of it is not covered by every voucher or while any cost of the Dossier is pending.
 
 **"Réel" only when complete:** every received row is covered by every submitted voucher, and no cost line is pending. An estimate without an invoice is pending. Otherwise the cost stays "Estimé", with a hint on the costing row when a lot missed a voucher's costs or an expected cost alone keeps the item estimated. Unit costs keep 6 decimals.
 
@@ -249,7 +255,7 @@ A closed Dossier is read-only in the form.
 - **Purchase Manager:** create, read and write. Create stays, as granted since PR 1.
 - **Purchase User, Accounts User:** read.
 - The role and the Dossier permissions are exported to fixtures.
-- **No Custom DocPerm on ERPNext DocTypes.** The first Custom DocPerm on a DocType replaces all its standard permissions. So the server checks the role (`access.py`: "Responsable Import" or System Manager) and writes the draft voucher or the Item Price with `ignore_permissions`. A user who already had ERPNext's rights for the action keeps them: whoever may create a Landed Cost Voucher may finalise, and whoever may create and write Item Price may update prices.
+- **No Custom DocPerm on ERPNext DocTypes.** The first Custom DocPerm on a DocType replaces all its standard permissions. So the server checks the role (`access.py`: "Responsable Import" or System Manager) and writes the draft voucher or the Item Price with `ignore_permissions`. A user who already had ERPNext's rights for the action keeps them: whoever may create a Landed Cost Voucher may finalise, and whoever may create and write Item Price may update prices. Finalising also needs write on the Dossier.
 - **Submitting the voucher** stays with ERPNext's own rights (Stock Manager). The importer prepares it, a stock manager checks and posts it.
 - **Journal Entry rights** for cash costs are unchanged: the user's existing roles decide.
 - **"Rouvrir le dossier":** Responsable Import and System Manager. The server path checks the user's write right before locking the row.

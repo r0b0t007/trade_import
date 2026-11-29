@@ -228,7 +228,10 @@ MAX_REOPEN_REASON = 500
 
 @frappe.whitelist()
 def reopen_dossier(dossier: str, reason: str) -> str:
-	"""Reopen a closed Dossier: an import manager only, with a reason logged as a comment.
+	"""Reopen a closed Dossier: an import manager only, with a reason logged as an "Info" comment.
+
+	An "Info" comment is a timeline entry: the form offers its author no edit, unlike a user comment.
+	The status change is in the Dossier's Version as well.
 
 	The status is computed again from the documents, as for any refresh, so a Dossier whose costs
 	are still covered goes back to "Coûts finalisés" and a late cost then reopens the costs. It
@@ -253,7 +256,7 @@ def reopen_dossier(dossier: str, reason: str) -> str:
 	doc.status = None  # compute_status keeps "Clôturé"; cleared, the save computes it again
 	doc.flags.from_linked_document = True
 	doc.save()
-	doc.add_comment("Comment", _("Dossier rouvert. Motif : {0}").format(frappe.utils.escape_html(reason)))
+	doc.add_comment("Info", _("Dossier rouvert. Motif : {0}").format(frappe.utils.escape_html(reason)))
 	return doc.status
 
 

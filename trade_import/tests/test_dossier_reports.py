@@ -2,7 +2,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import UnitTestCase
-from frappe.utils import flt, getdate
+from frappe.utils import add_days, flt, getdate, nowdate
 
 from trade_import.dossier import api
 from trade_import.tests.test_dossier_pricing import ITEM_B, PricingTestCase
@@ -46,17 +46,22 @@ class TestTrackingRules(UnitTestCase):
 
 
 class ReportCase(PricingTestCase):
+	def other_company(self):
+		if not frappe.db.exists("Company", "_Test DI Other Reports"):
+			frappe.get_doc(
+				{
+					"doctype": "Company",
+					"company_name": "_Test DI Other Reports",
+					"abbr": "TDR",
+					"default_currency": self.company_currency,
+					"country": frappe.db.get_value("Company", self.company, "country"),
+				}
+			).insert(ignore_permissions=True)
+		return frappe.get_doc("Company", "_Test DI Other Reports")
+
 	def restricted_user(self, email, *roles):
 		"""A user whose User Permission limits them to another company."""
-		other = frappe.get_doc(
-			{
-				"doctype": "Company",
-				"company_name": "_Test DI Other Reports",
-				"abbr": "TDR",
-				"default_currency": self.company_currency,
-				"country": frappe.db.get_value("Company", self.company, "country"),
-			}
-		).insert(ignore_permissions=True)
+		other = self.other_company()
 		user = make_user(email, *roles, case=self)
 		permission = frappe.get_doc(
 			{"doctype": "User Permission", "user": user, "allow": "Company", "for_value": other.name}
@@ -171,6 +176,22 @@ class TestLandedCostReport(ReportCase):
 			_columns, data, message, _chart = per_item.execute({"company": self.company})
 		self.assertEqual(len(data), 1)
 		self.assertEqual(message, "Résultat tronqué à 1 lignes : affinez les filtres.")
+
+	def test_the_cap_keeps_the_newest_rows_of_the_company(self):
+		old, new, foreign = self.groupage(), self.groupage(), self.groupage()
+		frappe.db.set_value("Dossier Importation", foreign.name, "company", self.other_company().name)
+		for dossier, days in ((old, -30), (new, -1), (foreign, 0)):
+			for row in dossier.prix:
+				frappe.db.set_value(
+					"Dossier Importation Prix", row.name, "date_reception", add_days(nowdate(), days)
+				)
+		with patch.object(per_item, "ROW_LIMIT", 2):
+			_columns, data, message, _chart = per_item.execute({"company": self.company})
+		# the other company's rows, the newest, take no place under the cap; the oldest is dropped
+		self.assertEqual(
+			[(row.dossier, row.item_code) for row in data], [(new.name, self.item_code), (new.name, ITEM_B)]
+		)
+		self.assertEqual(message, "Résultat tronqué à 2 lignes : affinez les filtres.")
 
 	def test_the_estimates_without_a_reception_date_come_last(self):
 		estimated = self.groupage()

@@ -60,7 +60,7 @@ frappe.ui.form.on("Dossier Importation", {
 			articles.every((row) => flt(row.received_qty, 6) >= flt(row.qty, 6));
 		const has_unposted = lines.some((row) => to_post(row) !== 0);
 		// A late invoice or cash cost reopens the Dossier on the server; the button does not wait for that.
-		if (received && has_unposted) {
+		if (received && has_unposted && can_finalise()) {
 			frm.add_custom_button(__("Finaliser les coûts"), () => finalise_costs(frm), group);
 		}
 		const needs_split = lines.some((row) => MANUAL_METHODS.includes(row.methode));
@@ -509,6 +509,14 @@ function open_split_dialog(frm, rows) {
 	});
 	dialog.show();
 	dialog.fields_dict.frais.df.onchange();
+}
+
+// Same rule as the server's access.require_finalise (write on the Dossier is checked above).
+function can_finalise() {
+	return (
+		frappe.user.has_role(IMPORT_MANAGER_ROLES) ||
+		frappe.model.can_create("Landed Cost Voucher")
+	);
 }
 
 // Same rule as the server's access.require_price_update.

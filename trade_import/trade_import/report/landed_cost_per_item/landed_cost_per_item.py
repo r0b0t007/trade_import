@@ -92,75 +92,75 @@ def get_data(filters) -> list[frappe._dict]:
 
 
 def get_rows(filters) -> tuple[list[frappe._dict], bool]:
-	"""The rows of the company and whether the cap cut them."""
-	conditions = {"parentfield": "prix"}
-	if filters.item_code:
-		conditions["item_code"] = filters.item_code
-	if filters.reel_seulement:
-		conditions["source_cout"] = rules.SOURCE_ACTUAL
-	if filters.from_date and filters.to_date:
-		conditions["date_reception"] = ("between", [filters.from_date, filters.to_date])
-	elif filters.from_date:
-		conditions["date_reception"] = (">=", filters.from_date)
-	elif filters.to_date:
-		conditions["date_reception"] = ("<=", filters.to_date)
-	fields = [
-		"parent as dossier",
-		"date_reception",
-		"item_code",
-		"item_name",
-		"stock_uom",
-		"stock_qty",
-		"valeur_marchandises",
-		"frais",
-		"cout_unitaire",
-		"source_cout",
-		"prix_suggere",
-		"remarque",
+	"""The rows of the company, newest first, and whether the cap cut them.
+
+	The company is filtered in the query, before the cap, and the cap drops the oldest rows; the
+	estimates not received yet (no reception date) come after the dated rows.
+	"""
+	conditions = [
+		["Dossier Importation Prix", "parentfield", "=", "prix"],
+		["Dossier Importation", "company", "=", filters.company],
 	]
-
-	def read(extra: dict, limit: int) -> list:
-		# parent_doctype: the child rows are permission-checked through their parent Dossier
-		return frappe.get_list(
-			"Dossier Importation Prix",
-			parent_doctype="Dossier Importation",
-			filters={**conditions, **extra},
-			fields=fields,
-			order_by="date_reception asc, parent asc, idx asc",
-			limit=limit,
-		)
-
-	# dated rows first, the estimates (no reception date) after them
-	rows = read({"date_reception": conditions.get("date_reception", ("is", "set"))}, ROW_LIMIT + 1)
-	if "date_reception" not in conditions and len(rows) <= ROW_LIMIT:
-		rows += read({"date_reception": ("is", "not set")}, ROW_LIMIT + 1 - len(rows))
+	if filters.item_code:
+		conditions.append(["Dossier Importation Prix", "item_code", "=", filters.item_code])
+	if filters.reel_seulement:
+		conditions.append(["Dossier Importation Prix", "source_cout", "=", rules.SOURCE_ACTUAL])
+	if filters.from_date:
+		conditions.append(["Dossier Importation Prix", "date_reception", ">=", filters.from_date])
+	if filters.to_date:
+		conditions.append(["Dossier Importation Prix", "date_reception", "<=", filters.to_date])
+	# parent_doctype: the child rows are permission-checked through their parent Dossier
+	rows = frappe.get_list(
+		"Dossier Importation Prix",
+		parent_doctype="Dossier Importation",
+		filters=conditions,
+		fields=[
+			"parent as dossier",
+			"date_reception",
+			"item_code",
+			"item_name",
+			"stock_uom",
+			"stock_qty",
+			"valeur_marchandises",
+			"frais",
+			"cout_unitaire",
+			"source_cout",
+			"prix_suggere",
+			"remarque",
+		],
+		# a descending date puts the rows without one last
+		order_by="date_reception desc, parent desc, idx asc",
+		limit=ROW_LIMIT + 1,
+	)
 	truncated = len(rows) > ROW_LIMIT
 	rows = rows[:ROW_LIMIT]
-	parents = {
-		parent.name: parent
-		for parent in frappe.get_all(
+	statuses = dict(
+		frappe.get_all(
 			"Dossier Importation",
 			filters={"name": ("in", list({row.dossier for row in rows}))},
-			fields=["name", "status", "company"],
+			fields=["name", "status"],
+			as_list=True,
 		)
-	}
-	rows = [row for row in rows if parents.get(row.dossier, {}).get("company") == filters.company]
+	)
 	currency = frappe.get_cached_value("Company", filters.company, "default_currency")
 	for row in rows:
-		row.status = parents[row.dossier].status
+		row.status = statuses.get(row.dossier)
 		row.currency = currency
 	return rows, truncated
 
 
 def get_chart(filters, data) -> dict | None:
-	"""One item over time: its unit cost per Dossier, oldest first."""
+	"""One item over time: its unit cost per Dossier, oldest first, the estimates not received yet last."""
 	if not filters.item_code or not data:
 		return None
+	rows = [row for row in reversed(data) if row.date_reception] + [
+		row for row in data if not row.date_reception
+	]
 	return {
 		"data": {
-			"labels": [row.dossier for row in data],
+			"labels": [row.dossier for row in rows],
 			"datasets": [
-				{"name": _("Coût de revient unitaire"), "values": [row.cout_unitaire for row in data]}
+				{"name": _("Coût de revient unitaire"), "values": [row.cout_unitaire for row in rows]}
 			],
 		},
 		"type": "line",
