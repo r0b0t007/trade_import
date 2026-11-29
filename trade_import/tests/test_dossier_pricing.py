@@ -461,6 +461,21 @@ class TestActualRule(PricingTestCase):
 			],
 		)
 
+	def test_a_lot_not_covered_by_every_voucher_shows_how_to_fix_it(self):
+		dossier = self.receive_groupage(self.groupage(ordered_a=150))
+		self.invoice_and_voucher(dossier)
+		self.assertEqual([row.get("remarque") for row in dossier.prix], [None, None])
+		self.line(dossier, self.item_code).qty = 150
+		dossier.save()
+		(third,) = api.create_receipts(dossier.name)
+		frappe.get_doc("Purchase Receipt", third).submit()
+		dossier.reload()
+		hint = "Un lot reçu après le bon de coût d'achat n'a pas reçu tous les frais : annulez les bons et finalisez à nouveau."
+		self.assertEqual(
+			[(row.item_code, row.source_cout, row.get("remarque")) for row in dossier.prix],
+			[(self.item_code, "Estimé", hint), (ITEM_B, "Réel", None)],
+		)
+
 	def test_an_expected_cost_not_invoiced_yet_keeps_the_items_estimated(self):
 		dossier = self.groupage()
 		dossier.append("frais", {"type_frais": "Assurance", "montant_estime": 30})  # by value

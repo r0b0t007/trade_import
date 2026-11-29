@@ -9,6 +9,7 @@ docs/plans/2026-11-28-dossier-importation-pr3.md.
 """
 
 import frappe
+from frappe import _
 from frappe.utils import flt
 
 from trade_import.dossier import costs, rules, split
@@ -23,6 +24,7 @@ PRICE_FIELDS = (
 	"cout_unitaire",
 	"source_cout",
 	"date_reception",
+	"remarque",
 )
 
 
@@ -239,7 +241,9 @@ def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict
 	"""One costing row per costed item, updated in place (keyed by item); a row of no costed item is dropped.
 
 	The actual from `posted` when it is complete, else the sums of its lines' estimate. A row whose
-	figures did not change is left as it is, so a save without change writes no new Version.
+	figures did not change is left as it is, so a save without change writes no new Version. An item
+	with a received row not covered by every voucher of the Dossier gets a hint (`remarque`): only
+	one voucher spreading every cost over every row values that lot right.
 	"""
 	codes = list(dict.fromkeys(row.item_code for row in doc.articles if row.item_code in costed))
 	items = (
@@ -302,6 +306,11 @@ def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict
 			"frais": flt(charges, row.precision("frais")),
 			"source_cout": source,
 			"date_reception": max(received) if received else None,
+			"remarque": _(
+				"Un lot reçu après le bon de coût d'achat n'a pas reçu tous les frais : annulez les bons et finalisez à nouveau."
+			)
+			if any(not entry.covered for entry in actual)
+			else None,
 		}
 		values["cout_unitaire"] = rules.landed_unit_cost(
 			values["valeur_marchandises"],
