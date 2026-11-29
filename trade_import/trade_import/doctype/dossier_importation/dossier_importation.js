@@ -563,7 +563,8 @@ function tax_warning_html(text) {
 function open_price_dialog(frm, info) {
 	const currency = frappe.get_doc(":Company", frm.doc.company)?.default_currency;
 	const current = info.current || {};
-	const rows = (frm.doc.prix || [])
+	// The stored costing, not the form loaded here: another session may have moved it since.
+	const rows = (info.rows || [])
 		// A row whose suggestion rounds to 0 stays visible, with a note: the user types the price.
 		.filter((row) => flt(row.cout_unitaire) > 0)
 		.map((row, index) => {
@@ -582,7 +583,7 @@ function open_price_dialog(frm, info) {
 				stock_uom: row.stock_uom,
 				source_cout: row.source_cout,
 				cout_unitaire: row.cout_unitaire,
-				prix_actuel: current[row.item_code] ?? row.prix_actuel,
+				prix_actuel: current[row.item_code] ?? 0,
 				suggestion: [suggestion, ...notes].join(" "),
 				prix: row.prix_suggere,
 				// A grid Currency column reads its currency from a field of the row, not from a code.
@@ -693,6 +694,8 @@ function open_price_dialog(frm, info) {
 				method: "trade_import.dossier.api.update_prices",
 				args: {
 					dossier: frm.doc.name,
+					// The server refuses the update if the Dossier changed since the dialog opened.
+					modified: info.modified,
 					prices: chosen.map((row) => ({
 						item_code: row.item_code,
 						rate: row.prix,

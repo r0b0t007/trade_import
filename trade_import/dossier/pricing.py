@@ -17,7 +17,7 @@ from datetime import date
 import frappe
 from frappe import _
 from frappe.query_builder.functions import IfNull
-from frappe.utils import add_days, cint, flt, formatdate, getdate
+from frappe.utils import add_days, cint, flt, formatdate, get_datetime, getdate
 
 from trade_import.dossier import access, costs, rules, split
 
@@ -683,7 +683,13 @@ def other_unit_warnings(
 
 
 def price_dialog(dossier: str) -> dict:
-	"""What the update dialog shows when it opens, read fresh: current prices HT, warnings per item, tax warning."""
+	"""What the update dialog shows when it opens, read fresh from the stored Dossier.
+
+	The stored costing rows (the dialog builds only from them, never from the form loaded in the
+	browser, which another session may have overtaken), the current prices HT, the warnings per item,
+	the tax warning, and the Dossier's `modified`, which the update checks (`update_prices`). Read
+	on the Dossier is enough: the current prices are on its form already.
+	"""
 	doc = frappe.get_doc("Dossier Importation", dossier)
 	doc.check_permission("read")
 	stock_uoms = {row.item_code: row.stock_uom for row in doc.get("prix") or []}
@@ -692,6 +698,18 @@ def price_dialog(dossier: str) -> dict:
 	current = effective_prices(stock_uoms, price_list, rows)
 	precision = price_precision(frappe.get_cached_value("Company", doc.company, "default_currency"))
 	return {
+		"rows": [
+			{
+				"item_code": row.item_code,
+				"stock_uom": row.stock_uom,
+				"source_cout": row.source_cout,
+				"cout_unitaire": flt(row.cout_unitaire),
+				"prix_suggere": flt(row.prix_suggere),
+				"remarque": row.remarque or None,
+			}
+			for row in doc.get("prix") or []
+		],
+		"modified": str(doc.modified),
 		"current": {
 			code: flt(current[code].price_list_rate, precision) if code in current else 0
 			for code in stock_uoms
@@ -745,7 +763,7 @@ def tax_included_warning(company: str) -> str | None:
 	return None
 
 
-def update_prices(dossier: str, prices: list[dict]) -> dict:
+def update_prices(dossier: str, prices: list[dict], modified: str | None = None) -> dict:
 	"""Write the ticked prices to the Dossier's selling price list.
 
 	Returns {"item_prices": the Item Price names written, "warnings": `other_unit_warnings` of the
@@ -754,13 +772,20 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 
 	Called only from the "Mettre à jour la liste de prix" dialog: no hook or job calls it. `prices`
 	holds the ticked rows only, as {"item_code", "rate"}, with the rate the user may have edited.
-	The open-ended Item Price in force today for the item and its stock unit (`current_prices`) is
+	`modified` is the Dossier's as the dialog read it (`price_dialog`): a Dossier changed since is
+	refused, so a price is never written from a costing another session has moved. The open-ended Item Price in force today for the item and its stock unit (`current_prices`) is
 	updated, else one is created from today, or from the day after a promotion in force ends: the
 	update never ends a dated price.
 	"""
-	doc = frappe.get_doc("Dossier Importation", dossier)
-	doc.check_permission("read")
+	# rights first, so a refused user never takes the row lock
+	frappe.has_permission("Dossier Importation", "read", dossier, throw=True)
 	access.require_price_update()
+	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
+	if not modified or get_datetime(modified) != get_datetime(doc.modified):
+		frappe.throw(
+			_("Le coût de revient a changé depuis l'ouverture : rouvrez la fenêtre."),
+			title=_("Coût de revient modifié"),
+		)
 	if not isinstance(prices, list | tuple) or not all(isinstance(entry, dict) for entry in prices):
 		frappe.throw(_("Les prix envoyés ne sont pas lisibles."))
 	wanted = {}
