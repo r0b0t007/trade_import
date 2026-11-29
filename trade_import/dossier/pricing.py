@@ -8,10 +8,12 @@ see `_is_complete`. The formula and a worked example are in
 docs/plans/2026-11-28-dossier-importation-pr3.md.
 """
 
+from datetime import date
+
 import frappe
 from frappe import _
 from frappe.query_builder.functions import IfNull
-from frappe.utils import flt, getdate
+from frappe.utils import cint, flt, getdate
 
 from trade_import.dossier import access, costs, rules, split
 
@@ -393,34 +395,72 @@ def price_precision(currency: str | None) -> int:
 	return get_field_precision(frappe.get_meta("Item Price").get_field("price_list_rate"), currency=currency)
 
 
-def current_prices(item_codes: list[str], price_list: str | None) -> dict[tuple[str, str], frappe._dict]:
-	"""(item, unit) -> the Item Price in force today on the list, not tied to a customer, supplier or batch.
-
-	When several are in force, the one valid from the latest date, then the last changed.
-	"""
-	if not item_codes or not price_list:
-		return {}
+def _list_prices(item_codes: list[str], price_list: str) -> list[frappe._dict]:
+	"""The Item Prices of these items on the list that are not tied to a customer, supplier or batch."""
 	price = frappe.qb.DocType("Item Price")
-	today = getdate()
-	rows = (
+	return (
 		frappe.qb.from_(price)
-		.select(price.name, price.item_code, price.uom, price.price_list_rate)
+		.select(
+			price.name,
+			price.item_code,
+			price.uom,
+			price.price_list_rate,
+			price.valid_from,
+			price.valid_upto,
+			price.packing_unit,
+			price.modified,
+		)
 		.where(
 			(price.price_list == price_list)
 			& price.item_code.isin(list(item_codes))
 			& (IfNull(price.customer, "") == "")
 			& (IfNull(price.supplier, "") == "")
 			& (IfNull(price.batch_no, "") == "")
-			& (price.valid_from.isnull() | (price.valid_from <= today))
-			& (price.valid_upto.isnull() | (price.valid_upto >= today))
 		)
-		.orderby(price.valid_from, order=frappe.qb.desc)
-		.orderby(price.modified, order=frappe.qb.desc)
 		.run(as_dict=True)
 	)
-	found: dict[tuple[str, str], frappe._dict] = {}
+
+
+def _is_base_price(row: frappe._dict, stock_uom: str, today) -> bool:
+	"""The open-ended price of the stock unit in force today: the one the update may rewrite.
+
+	An empty unit is the stock unit, as ERPNext reads it. A price for a packing unit, a price with
+	an end date (a promotion, an expired price) and a price that starts later are not.
+	"""
+	return (
+		(row.uom or stock_uom) == stock_uom
+		and not cint(row.packing_unit)
+		and (not row.valid_from or getdate(row.valid_from) <= today)
+		and not row.valid_upto
+	)
+
+
+def current_prices(stock_uoms: dict[str, str], price_list: str | None) -> dict[str, frappe._dict]:
+	"""Item -> its open-ended Item Price in force today on the list for its stock unit (`_is_base_price`).
+
+	The price the update rewrites, so "Prix actuel" is what the new price replaces. When several
+	qualify, ERPNext's order: the latest `valid_from`, a row with its unit before an empty one,
+	then the last changed.
+	"""
+	if not stock_uoms or not price_list:
+		return {}
+	today = getdate()
+	rows = [
+		row
+		for row in _list_prices(list(stock_uoms), price_list)
+		if _is_base_price(row, stock_uoms.get(row.item_code), today)
+	]
+	rows.sort(
+		key=lambda row: (
+			getdate(row.valid_from) if row.valid_from else date.min,
+			bool(row.uom),
+			row.modified,
+		),
+		reverse=True,
+	)
+	found: dict[str, frappe._dict] = {}
 	for row in rows:
-		found.setdefault((row.item_code, row.uom), row)
+		found.setdefault(row.item_code, row)
 	return found
 
 
@@ -435,9 +475,9 @@ def set_prices(doc) -> None:
 		frappe.db.get_value("Price List", price_list, "currency") if price_list else None
 	) or frappe.get_cached_value("Company", doc.company, "default_currency")
 	precision = price_precision(currency)
-	current = current_prices([row.item_code for row in doc.get("prix") or []], price_list)
+	current = current_prices({row.item_code: row.stock_uom for row in doc.get("prix") or []}, price_list)
 	for row in doc.get("prix") or []:
-		hit = current.get((row.item_code, row.stock_uom))
+		hit = current.get(row.item_code)
 		values = {
 			"prix_actuel": flt(hit.price_list_rate, precision) if hit else 0,
 			"prix_suggere": rules.suggested_price(row.cout_unitaire, doc.get("taux_marge"), precision)
@@ -449,12 +489,24 @@ def set_prices(doc) -> None:
 				row.set(field, value)
 
 
+def _starts_today(item_code: str, stock_uom: str, price_list: str, today) -> bool:
+	"""A price of the stock unit on the list, not tied to a party, batch or packing unit, starts today."""
+	return any(
+		row.uom == stock_uom
+		and not cint(row.packing_unit)
+		and row.valid_from
+		and getdate(row.valid_from) == today
+		for row in _list_prices([item_code], price_list)
+	)
+
+
 def update_prices(dossier: str, prices: list[dict]) -> list[str]:
 	"""Write the ticked prices to the Dossier's selling price list; return the Item Price names.
 
 	Called only from the "Mettre à jour la liste de prix" dialog: no hook or job calls it. `prices`
 	holds the ticked rows only, as {"item_code", "rate"}, with the rate the user may have edited.
-	The Item Price in force today for the item and its stock unit is updated, else one is created.
+	The open-ended Item Price in force today for the item and its stock unit (`current_prices`) is
+	updated, else one is created from today.
 	"""
 	doc = frappe.get_doc("Dossier Importation", dossier)
 	doc.check_permission("read")
@@ -471,7 +523,6 @@ def update_prices(dossier: str, prices: list[dict]) -> list[str]:
 		frappe.throw(problem, title=_("Liste de prix"))
 	precision = price_precision(frappe.get_cached_value("Company", doc.company, "default_currency"))
 	rows = {row.item_code: row for row in doc.get("prix") or []}
-	current = current_prices(list(rows), doc.liste_prix)
 	checked = []
 	for code, entry in wanted.items():
 		row = rows.get(code)
@@ -481,13 +532,26 @@ def update_prices(dossier: str, prices: list[dict]) -> list[str]:
 		if rate <= 0:
 			frappe.throw(_("Le prix de l'article {0} doit être supérieur à zéro.").format(frappe.bold(code)))
 		checked.append((code, row, rate))
+	current = current_prices({code: row.stock_uom for code, row, _rate in checked}, doc.liste_prix)
+	today = getdate()
+	for code, row, _rate in checked:
+		if code not in current and _starts_today(code, row.stock_uom, doc.liste_prix, today):
+			# a new price from today would be a duplicate of it for ERPNext
+			frappe.throw(
+				_(
+					"L'article {0} a déjà sur cette liste un prix daté qui commence aujourd'hui : modifiez-le dans la liste de prix."
+				).format(frappe.bold(code))
+			)
 	written = []
 	for code, row, rate in checked:
-		hit = current.get((code, row.stock_uom))
+		hit = current.get(code)
 		if hit:
 			price = frappe.get_doc("Item Price", hit.name)
 			price.price_list_rate = rate
+			# an empty unit reads as the stock unit; ERPNext requires one to save the row
+			price.uom = price.uom or row.stock_uom
 		else:
+			# as ERPNext adds a price: from today, so a dated or expired price is never rewritten
 			price = frappe.get_doc(
 				{
 					"doctype": "Item Price",
@@ -495,6 +559,7 @@ def update_prices(dossier: str, prices: list[dict]) -> list[str]:
 					"price_list": doc.liste_prix,
 					"uom": row.stock_uom,
 					"price_list_rate": rate,
+					"valid_from": today,
 				}
 			)
 		# access.require_price_update() is the gate: ERPNext gives Item Price to its master managers only

@@ -1122,3 +1122,66 @@ class TestPriceUpdate(PriceTestCase):
 			with self.assertRaises(frappe.PermissionError):
 				api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.25}])
 		self.assertEqual(frappe.db.count("Item Price", {"price_list": "_Test DI Vente"}), 0)
+
+
+class TestWhichItemPrice(PriceTestCase):
+	"""The update rewrites the open-ended price in force today for the stock unit, else adds one from today."""
+
+	def refreshed(self, dossier):
+		dossier.reload()
+		dossier.save()
+		return dossier
+
+	def test_an_expired_price_does_not_block_the_update(self):
+		dossier = self.priced_groupage()
+		expired = self.item_price(
+			self.item_code,
+			dossier.liste_prix,
+			30,
+			valid_from=add_days(nowdate(), -30),
+			valid_upto=add_days(nowdate(), -1),
+		)
+		frappe.db.set_value("Item Price", expired.name, "valid_from", None)  # open from the start
+		api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+		self.assertEqual(frappe.db.get_value("Item Price", expired.name, "price_list_rate"), 30)
+		new = frappe.get_all(
+			"Item Price",
+			filters={
+				"price_list": dossier.liste_prix,
+				"item_code": self.item_code,
+				"name": ("!=", expired.name),
+			},
+			fields=["price_list_rate", "valid_from", "valid_upto"],
+		)
+		self.assertEqual(
+			[(flt(row.price_list_rate), str(row.valid_from), row.valid_upto) for row in new],
+			[(39.34, nowdate(), None)],
+		)
+
+	def test_a_base_price_is_updated_and_a_dated_promotion_left_alone(self):
+		dossier = self.priced_groupage()
+		base = self.item_price(self.item_code, dossier.liste_prix, 35, valid_from=add_days(nowdate(), -30))
+		promotion = self.item_price(
+			self.item_code,
+			dossier.liste_prix,
+			30,
+			valid_from=add_days(nowdate(), -2),
+			valid_upto=add_days(nowdate(), 5),
+		)
+		self.assertEqual(flt(self.refreshed(dossier).prix[0].prix_actuel), 35)
+		api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+		self.assertEqual(frappe.db.get_value("Item Price", base.name, "price_list_rate"), 39.34)
+		self.assertEqual(
+			frappe.db.get_value("Item Price", promotion.name, ["price_list_rate", "valid_upto"]),
+			(30, frappe.utils.getdate(add_days(nowdate(), 5))),
+		)
+		self.assertEqual(len(self.prices_of(dossier.liste_prix, self.item_code)), 2)
+
+	def test_an_item_price_without_a_unit_counts_as_the_stock_unit(self):
+		dossier = self.priced_groupage()
+		price = self.item_price(self.item_code, dossier.liste_prix, 35)
+		frappe.db.set_value("Item Price", price.name, "uom", None)
+		self.assertEqual(flt(self.refreshed(dossier).prix[0].prix_actuel), 35)
+		api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+		self.assertEqual(self.prices_of(dossier.liste_prix, self.item_code), [39.34])
+		self.assertEqual(frappe.db.get_value("Item Price", price.name, "price_list_rate"), 39.34)
