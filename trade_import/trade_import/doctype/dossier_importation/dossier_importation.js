@@ -25,6 +25,9 @@ frappe.ui.form.on("Dossier Importation", {
 			frm.set_read_only();
 			frm.set_intro(__("Ce dossier est clôturé : il n'est plus modifiable."), "blue");
 			frm.disable_save();
+			if (frappe.user.has_role(IMPORT_MANAGER_ROLES)) {
+				frm.add_custom_button(__("Rouvrir le dossier"), () => reopen_dossier(frm), group);
+			}
 			return;
 		}
 		if (!frm.perm[0].write) return;
@@ -299,15 +302,41 @@ function finalise_costs(frm) {
 
 function close_dossier(frm) {
 	save_first(frm, () => {
-		frappe.confirm(__("Clôturer ce dossier ? Cette étape ne se défait pas."), () => {
+		frappe.confirm(
+			__("Clôturer ce dossier ? Seul un responsable des importations pourra le rouvrir."),
+			() => {
+				frappe.call({
+					method: "trade_import.dossier.api.close_dossier",
+					args: { dossier: frm.doc.name },
+					freeze: true,
+					callback: () => frm.reload_doc(),
+				});
+			}
+		);
+	});
+}
+
+function reopen_dossier(frm) {
+	frappe.prompt(
+		[
+			{
+				fieldname: "reason",
+				fieldtype: "Small Text",
+				label: __("Motif de la réouverture"),
+				reqd: 1,
+			},
+		],
+		({ reason }) => {
 			frappe.call({
-				method: "trade_import.dossier.api.close_dossier",
-				args: { dossier: frm.doc.name },
+				method: "trade_import.dossier.api.reopen_dossier",
+				args: { dossier: frm.doc.name, reason },
 				freeze: true,
 				callback: () => frm.reload_doc(),
 			});
-		});
-	});
+		},
+		__("Rouvrir le dossier"),
+		__("Rouvrir")
+	);
 }
 
 function show_split_dialog(frm) {

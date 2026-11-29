@@ -6,7 +6,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
-from trade_import.dossier import costs, pricing, rules
+from trade_import.dossier import access, costs, pricing, rules
 from trade_import.dossier.lines import available_qty, check_stock_items
 
 
@@ -221,6 +221,30 @@ def close_dossier(dossier: str) -> None:
 	doc.status = rules.STATUS_CLOSED
 	doc.flags.from_linked_document = True
 	doc.save()
+
+
+@frappe.whitelist()
+def reopen_dossier(dossier: str, reason: str) -> str:
+	"""Reopen a closed Dossier: an import manager only, with a reason logged as a comment.
+
+	The status is computed again from the documents, as for any refresh, so a Dossier whose costs
+	are still covered goes back to "Coûts finalisés" and a late cost then reopens the costs. It
+	saves through the server path (`from_linked_document`): a user save of a closed Dossier is
+	refused, and the only way out of "Clôturé" is this method.
+	"""
+	access.require_import_manager(_("Seul un responsable des importations peut rouvrir un dossier."))
+	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
+	doc.check_permission("write")
+	reason = (reason or "").strip()
+	if not reason:
+		frappe.throw(_("Indiquez le motif de la réouverture."), title=_("Motif requis"))
+	if doc.status != rules.STATUS_CLOSED:
+		frappe.throw(_("Le dossier {0} n'est pas clôturé.").format(frappe.bold(doc.name)))
+	doc.status = None  # compute_status keeps "Clôturé"; cleared, the save computes it again
+	doc.flags.from_linked_document = True
+	doc.save()
+	doc.add_comment("Comment", _("Dossier rouvert. Motif : {0}").format(frappe.utils.escape_html(reason)))
+	return doc.status
 
 
 @frappe.whitelist()
