@@ -10,7 +10,8 @@ docs/plans/2026-11-28-dossier-importation-pr3.md.
 
 import frappe
 from frappe import _
-from frappe.utils import flt
+from frappe.query_builder.functions import IfNull
+from frappe.utils import flt, getdate
 
 from trade_import.dossier import costs, rules, split
 
@@ -367,3 +368,66 @@ def check_pricing_inputs(doc) -> None:
 		problem = price_list_problem(doc.liste_prix, doc.company)
 		if problem:
 			frappe.throw(problem, title=_("Liste de prix"))
+
+
+def price_precision(currency: str | None) -> int:
+	"""The precision of Item Price's rate for `currency`: the suggested price is rounded to it."""
+	from frappe.model.meta import get_field_precision
+
+	return get_field_precision(frappe.get_meta("Item Price").get_field("price_list_rate"), currency=currency)
+
+
+def current_prices(item_codes: list[str], price_list: str | None) -> dict[tuple[str, str], frappe._dict]:
+	"""(item, unit) -> the Item Price in force today on the list, not tied to a customer, supplier or batch.
+
+	When several are in force, the one valid from the latest date, then the last changed.
+	"""
+	if not item_codes or not price_list:
+		return {}
+	price = frappe.qb.DocType("Item Price")
+	today = getdate()
+	rows = (
+		frappe.qb.from_(price)
+		.select(price.name, price.item_code, price.uom, price.price_list_rate)
+		.where(
+			(price.price_list == price_list)
+			& price.item_code.isin(list(item_codes))
+			& (IfNull(price.customer, "") == "")
+			& (IfNull(price.supplier, "") == "")
+			& (IfNull(price.batch_no, "") == "")
+			& (price.valid_from.isnull() | (price.valid_from <= today))
+			& (price.valid_upto.isnull() | (price.valid_upto >= today))
+		)
+		.orderby(price.valid_from, order=frappe.qb.desc)
+		.orderby(price.modified, order=frappe.qb.desc)
+		.run(as_dict=True)
+	)
+	found: dict[tuple[str, str], frappe._dict] = {}
+	for row in rows:
+		found.setdefault((row.item_code, row.uom), row)
+	return found
+
+
+def set_prices(doc) -> None:
+	"""Current and suggested price of each costing row, on the Dossier's price list. Every save.
+
+	Suggested price = `cout_unitaire` (6 decimals) x (1 + `taux_marge` / 100), only the result
+	rounded to the Item Price precision. A field whose value did not change is left as it is.
+	"""
+	price_list = doc.get("liste_prix")
+	currency = (
+		frappe.db.get_value("Price List", price_list, "currency") if price_list else None
+	) or frappe.get_cached_value("Company", doc.company, "default_currency")
+	precision = price_precision(currency)
+	current = current_prices([row.item_code for row in doc.get("prix") or []], price_list)
+	for row in doc.get("prix") or []:
+		hit = current.get((row.item_code, row.stock_uom))
+		values = {
+			"prix_actuel": flt(hit.price_list_rate, precision) if hit else 0,
+			"prix_suggere": rules.suggested_price(row.cout_unitaire, doc.get("taux_marge"), precision)
+			if flt(row.cout_unitaire) > 0
+			else 0,
+		}
+		for field, value in values.items():
+			if flt(row.get(field)) != value:
+				row.set(field, value)

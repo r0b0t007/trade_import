@@ -85,3 +85,8 @@ def landed_unit_cost(value: float, charges: float, stock_qty: float, precision: 
 	if not flt(stock_qty):
 		return 0.0
 	return flt((flt(value) + flt(charges)) / flt(stock_qty), precision)
+
+
+def suggested_price(unit_cost: float, markup_percent: float, precision: int) -> float:
+	"""Selling price at a markup on cost: unit cost x (1 + markup / 100), only the result rounded to `precision`."""
+	return flt(flt(unit_cost) * (1 + flt(markup_percent) / 100), precision)

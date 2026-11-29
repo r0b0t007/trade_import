@@ -933,3 +933,50 @@ class TestPricingInputs(PriceTestCase):
 		settings.liste_prix_vente_defaut = self.price_list("_Test DI Achat", selling=0, buying=1)
 		with self.assertRaisesRegex(frappe.ValidationError, "liste de vente"):
 			settings.validate()
+
+
+class TestSuggestedPrices(PriceTestCase):
+	def test_the_estimate_gives_a_first_suggestion(self):
+		dossier = self.groupage()
+		dossier.liste_prix, dossier.taux_marge = self.price_list(), 25
+		dossier.save()
+		# 30.5714 x 1.25 = 38.21425; 63.286 x 1.25 = 79.1075: only the result is rounded
+		self.assertEqual([flt(row.prix_suggere) for row in dossier.prix], [38.21, 79.11])
+
+	def test_the_actual_cost_gives_the_final_suggestion(self):
+		dossier = self.priced_groupage()
+		self.assertEqual([row.source_cout for row in dossier.prix], ["Réel", "Réel"])
+		self.assertEqual([flt(row.prix_suggere) for row in dossier.prix], [39.34, 79.25])
+
+	def test_no_markup_suggests_the_unit_cost(self):
+		dossier = self.groupage()
+		self.assertEqual([flt(row.prix_suggere) for row in dossier.prix], [30.57, 63.29])
+
+	def test_the_current_price_is_the_one_in_force_today_on_the_dossier_list(self):
+		selling = self.price_list()
+		self.item_price(self.item_code, selling, 35)
+		self.item_price(self.item_code, selling, 99, valid_from=add_days(nowdate(), 10))
+		self.item_price(self.item_code, self.price_list("_Test DI Vente 2"), 50)
+		dossier = self.groupage()
+		self.assertEqual([flt(row.prix_actuel) for row in dossier.prix], [0, 0])  # no list yet
+		dossier.liste_prix = selling
+		dossier.save()
+		self.assertEqual([flt(row.prix_actuel) for row in dossier.prix], [35, 0])
+
+	def test_a_customer_price_is_not_the_current_price(self):
+		selling = self.price_list()
+		customer = "_Test DI Customer"
+		if not frappe.db.exists("Customer", customer):
+			frappe.get_doc(
+				{
+					"doctype": "Customer",
+					"customer_name": customer,
+					"customer_group": frappe.db.get_value("Customer Group", {"is_group": 0}, "name"),
+					"territory": frappe.db.get_value("Territory", {"is_group": 0}, "name"),
+				}
+			).insert(ignore_permissions=True)
+		self.item_price(self.item_code, selling, 30, customer=customer)
+		dossier = self.groupage()
+		dossier.liste_prix = selling
+		dossier.save()
+		self.assertEqual(flt(dossier.prix[0].prix_actuel), 0)

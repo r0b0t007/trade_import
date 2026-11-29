@@ -17,4 +17,5 @@ class DossierImportation(Document):
 		lines.set_totals(self)
 		costs.prepare_costs(self)
 		pricing.prepare_costing(self)
+		pricing.set_prices(self)
 		self.status = lines.status_of(self)
