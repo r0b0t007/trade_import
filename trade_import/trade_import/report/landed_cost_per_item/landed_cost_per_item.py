@@ -5,13 +5,18 @@ from frappe import _
 
 from trade_import.dossier import rules
 
+ROW_LIMIT = 5000
+
 
 def execute(filters=None):
 	filters = frappe._dict(filters or {})
 	if not filters.company:
 		frappe.throw(_("Choisissez une société."))
-	data = get_data(filters)
-	return get_columns(), data, None, get_chart(filters, data)
+	data, truncated = get_rows(filters)
+	message = (
+		_("Résultat tronqué à {0} lignes : affinez les filtres.").format(ROW_LIMIT) if truncated else None
+	)
+	return get_columns(), data, message, get_chart(filters, data)
 
 
 def get_columns() -> list[dict]:
@@ -83,23 +88,12 @@ def get_columns() -> list[dict]:
 
 
 def get_data(filters) -> list[frappe._dict]:
-	# get_list: only the Dossiers the user may read (User Permissions included)
-	dossiers = {
-		row.name: row.status
-		for row in frappe.get_list(
-			"Dossier Importation",
-			filters={"company": filters.company},
-			fields=["name", "status"],
-			limit_page_length=0,
-		)
-	}
-	if not dossiers:
-		return []
-	conditions = {
-		"parenttype": "Dossier Importation",
-		"parentfield": "prix",
-		"parent": ("in", list(dossiers)),
-	}
+	return get_rows(filters)[0]
+
+
+def get_rows(filters) -> tuple[list[frappe._dict], bool]:
+	"""The rows of the company and whether the cap cut them."""
+	conditions = {"parentfield": "prix"}
 	if filters.item_code:
 		conditions["item_code"] = filters.item_code
 	if filters.reel_seulement:
@@ -110,31 +104,52 @@ def get_data(filters) -> list[frappe._dict]:
 		conditions["date_reception"] = (">=", filters.from_date)
 	elif filters.to_date:
 		conditions["date_reception"] = ("<=", filters.to_date)
-	# get_all on the child rows: their parents were already limited to the readable Dossiers above
-	rows = frappe.get_all(
-		"Dossier Importation Prix",
-		filters=conditions,
-		fields=[
-			"parent as dossier",
-			"date_reception",
-			"item_code",
-			"item_name",
-			"stock_uom",
-			"stock_qty",
-			"valeur_marchandises",
-			"frais",
-			"cout_unitaire",
-			"source_cout",
-			"prix_suggere",
-			"remarque",
-		],
-		order_by="date_reception asc, parent asc, idx asc",
-	)
+	fields = [
+		"parent as dossier",
+		"date_reception",
+		"item_code",
+		"item_name",
+		"stock_uom",
+		"stock_qty",
+		"valeur_marchandises",
+		"frais",
+		"cout_unitaire",
+		"source_cout",
+		"prix_suggere",
+		"remarque",
+	]
+
+	def read(extra: dict, limit: int) -> list:
+		# parent_doctype: the child rows are permission-checked through their parent Dossier
+		return frappe.get_list(
+			"Dossier Importation Prix",
+			parent_doctype="Dossier Importation",
+			filters={**conditions, **extra},
+			fields=fields,
+			order_by="date_reception asc, parent asc, idx asc",
+			limit=limit,
+		)
+
+	# dated rows first, the estimates (no reception date) after them
+	rows = read({"date_reception": conditions.get("date_reception", ("is", "set"))}, ROW_LIMIT + 1)
+	if "date_reception" not in conditions and len(rows) <= ROW_LIMIT:
+		rows += read({"date_reception": ("is", "not set")}, ROW_LIMIT + 1 - len(rows))
+	truncated = len(rows) > ROW_LIMIT
+	rows = rows[:ROW_LIMIT]
+	parents = {
+		parent.name: parent
+		for parent in frappe.get_all(
+			"Dossier Importation",
+			filters={"name": ("in", list({row.dossier for row in rows}))},
+			fields=["name", "status", "company"],
+		)
+	}
+	rows = [row for row in rows if parents.get(row.dossier, {}).get("company") == filters.company]
 	currency = frappe.get_cached_value("Company", filters.company, "default_currency")
 	for row in rows:
-		row.status = dossiers.get(row.dossier)
+		row.status = parents[row.dossier].status
 		row.currency = currency
-	return rows
+	return rows, truncated
 
 
 def get_chart(filters, data) -> dict | None:

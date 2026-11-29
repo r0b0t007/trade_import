@@ -2393,7 +2393,8 @@ class TestReopen(CostTestCase):
 		self.assertEqual(self.status(dossier), "Clôturé")
 		self.assertEqual(api.reopen_dossier(dossier.name, "x" * 500), "Coûts finalisés")
 
-	def test_reopening_after_the_voucher_was_cancelled_while_closed_gives_received(self):
+	def test_reopen_recomputes_the_status_from_the_documents(self):
+		# simulates a voucher cancelled outside the app (a closed Dossier refuses it through the app)
 		dossier = self.closed_dossier()
 		voucher = frappe.get_all(
 			"Landed Cost Voucher",

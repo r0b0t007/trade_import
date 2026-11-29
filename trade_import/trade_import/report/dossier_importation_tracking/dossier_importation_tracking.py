@@ -4,6 +4,8 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, date_diff, flt, getdate
 
+from trade_import.dossier import rules
+
 DATE_FIELDS = (
 	"date_depart_prevue",
 	"date_depart_reelle",
@@ -15,12 +17,19 @@ DATE_FIELDS = (
 	"date_reception_reelle",
 )
 
+ROW_LIMIT = 5000
+
 
 def execute(filters=None):
 	filters = frappe._dict(filters or {})
 	if not filters.company:
 		frappe.throw(_("Choisissez une société."))
-	return get_columns(), get_data(filters)
+	rows = get_data(filters)
+	message = None
+	if len(rows) > ROW_LIMIT:
+		rows = rows[:ROW_LIMIT]
+		message = _("Résultat tronqué à {0} lignes : affinez les filtres.").format(ROW_LIMIT)
+	return get_columns(), rows, message
 
 
 def gap_percent(estimate: float, actual: float) -> float | None:
@@ -30,11 +39,16 @@ def gap_percent(estimate: float, actual: float) -> float | None:
 	return flt((flt(actual) - flt(estimate)) / flt(estimate) * 100, 2)
 
 
-def transit_days(departed, arrived, today) -> int | None:
-	"""Days from the actual departure to the actual arrival, or to today while still in transit."""
+def transit_days(departed, arrived, today, status) -> int | None:
+	"""Days from the actual departure to the actual arrival; to today only while in transit."""
 	if not departed:
 		return None
-	return date_diff(arrived or today, departed)
+	if not arrived:
+		if status not in (rules.STATUS_IN_TRANSIT, rules.STATUS_IN_CUSTOMS):
+			return None
+		arrived = today
+	days = date_diff(arrived, departed)
+	return days if days >= 0 else None
 
 
 def get_columns() -> list[dict]:
@@ -112,7 +126,14 @@ def get_data(filters) -> list[frappe._dict]:
 	if filters.supplier:
 		names = frappe.get_all(
 			"Dossier Importation Article",
-			filters={"supplier": filters.supplier, "parenttype": "Dossier Importation"},
+			filters={
+				"supplier": filters.supplier,
+				"parenttype": "Dossier Importation",
+				"parent": (
+					"in",
+					frappe.get_all("Dossier Importation", filters={"company": filters.company}, pluck="name"),
+				),
+			},
 			pluck="parent",
 			distinct=True,
 		)
@@ -135,12 +156,12 @@ def get_data(filters) -> list[frappe._dict]:
 		filters=conditions,
 		fields=fields,
 		order_by="creation desc",
-		limit_page_length=0,
+		limit=ROW_LIMIT + 1,
 	)
 	currency = frappe.get_cached_value("Company", filters.company, "default_currency")
 	today = getdate()
 	for row in rows:
 		row.currency = currency
 		row.ecart_pct = gap_percent(row.total_frais_estime, row.total_frais_reel)
-		row.jours_transit = transit_days(row.date_depart_reelle, row.date_arrivee_reelle, today)
+		row.jours_transit = transit_days(row.date_depart_reelle, row.date_arrivee_reelle, today, row.status)
 	return rows
