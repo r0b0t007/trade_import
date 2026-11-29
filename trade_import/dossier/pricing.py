@@ -348,7 +348,9 @@ def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict
 
 def price_list_problem(price_list: str, company: str) -> str | None:
 	"""Why a price list cannot take the Dossier's suggested prices, in French; None when it can."""
-	values = frappe.db.get_value("Price List", price_list, ["currency", "selling", "enabled"], as_dict=True)
+	values = frappe.db.get_value(
+		"Price List", price_list, ["currency", "selling", "enabled", "price_not_uom_dependent"], as_dict=True
+	)
 	name = frappe.bold(price_list)
 	if not values:
 		return _("La liste de prix {0} n'existe pas.").format(name)
@@ -356,6 +358,11 @@ def price_list_problem(price_list: str, company: str) -> str | None:
 		return _("La liste de prix {0} n'est pas une liste de vente.").format(name)
 	if not values.enabled:
 		return _("La liste de prix {0} est désactivée.").format(name)
+	if values.price_not_uom_dependent:
+		# ERPNext would sell a box of 12 at the price of one stock unit
+		return _(
+			"La liste de prix {0} a « Prix non dépendant de l'UdM » coché : un prix par unité de stock y serait appliqué tel quel à un carton. Choisissez une autre liste."
+		).format(name)
 	currency = frappe.get_cached_value("Company", company, "default_currency")
 	if values.currency != currency:
 		return _(
@@ -500,8 +507,51 @@ def _starts_today(item_code: str, stock_uom: str, price_list: str, today) -> boo
 	)
 
 
-def update_prices(dossier: str, prices: list[dict]) -> list[str]:
-	"""Write the ticked prices to the Dossier's selling price list; return the Item Price names.
+def other_unit_warnings(stock_uoms: dict[str, str], price_list: str | None) -> dict[str, str]:
+	"""Item -> a warning when the list also has a price of it in another unit that has not expired.
+
+	The update leaves that price as it is: ERPNext keeps reading it for a sale in that unit.
+	"""
+	if not stock_uoms or not price_list:
+		return {}
+	today = getdate()
+	units: dict[str, list[str]] = {}
+	for row in _list_prices(list(stock_uoms), price_list):
+		unit = row.uom or stock_uoms.get(row.item_code)
+		if unit == stock_uoms.get(row.item_code) or (row.valid_upto and getdate(row.valid_upto) < today):
+			continue
+		found = units.setdefault(row.item_code, [])
+		if unit not in found:
+			found.append(unit)
+	return {
+		code: _(
+			"Un prix existe aussi en {0} sur cette liste : il reste en vigueur pour les ventes en {0}."
+		).format(", ".join(sorted(found)))
+		for code, found in units.items()
+	}
+
+
+def price_dialog(dossier: str) -> dict:
+	"""What the update dialog shows when it opens, read fresh: current price HT and warnings per item."""
+	doc = frappe.get_doc("Dossier Importation", dossier)
+	doc.check_permission("read")
+	stock_uoms = {row.item_code: row.stock_uom for row in doc.get("prix") or []}
+	current = current_prices(stock_uoms, doc.get("liste_prix"))
+	precision = price_precision(frappe.get_cached_value("Company", doc.company, "default_currency"))
+	return {
+		"current": {
+			code: flt(current[code].price_list_rate, precision) if code in current else 0
+			for code in stock_uoms
+		},
+		"warnings": other_unit_warnings(stock_uoms, doc.get("liste_prix")),
+	}
+
+
+def update_prices(dossier: str, prices: list[dict]) -> dict:
+	"""Write the ticked prices to the Dossier's selling price list.
+
+	Returns {"item_prices": the Item Price names written, "warnings": `other_unit_warnings` of the
+	written items}.
 
 	Called only from the "Mettre à jour la liste de prix" dialog: no hook or job calls it. `prices`
 	holds the ticked rows only, as {"item_code", "rate"}, with the rate the user may have edited.
@@ -565,7 +615,8 @@ def update_prices(dossier: str, prices: list[dict]) -> list[str]:
 		# access.require_price_update() is the gate: ERPNext gives Item Price to its master managers only
 		price.save(ignore_permissions=True)
 		written.append(price.name)
+	warnings = other_unit_warnings({code: row.stock_uom for code, row, _rate in checked}, doc.liste_prix)
 	# show the new current prices on the Dossier (a closed Dossier keeps its status)
 	doc.flags.from_linked_document = True
 	doc.save(ignore_permissions=True)
-	return written
+	return {"item_prices": written, "warnings": warnings}

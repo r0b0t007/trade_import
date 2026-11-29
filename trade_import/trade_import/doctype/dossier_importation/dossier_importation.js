@@ -493,153 +493,187 @@ function add_price_button(frm, group) {
 }
 
 function show_price_dialog(frm) {
-	save_first(frm, () => {
-		const currency = frappe.get_doc(":Company", frm.doc.company)?.default_currency;
-		const rows = (frm.doc.prix || [])
-			.filter((row) => flt(row.prix_suggere) > 0)
-			.map((row, index) => {
-				const estimated = row.source_cout === SOURCE_ESTIMATE;
-				const suggestion = format_currency(row.prix_suggere, currency);
-				return {
-					name: `prix-${index + 1}`,
-					idx: index + 1,
-					// An estimated cost is not final: the user ticks it knowingly.
-					__checked: estimated ? 0 : 1,
-					item_code: row.item_code,
-					stock_uom: row.stock_uom,
-					source_cout: row.source_cout,
-					cout_unitaire: row.cout_unitaire,
-					prix_actuel: row.prix_actuel,
-					suggestion: estimated ? `${suggestion} ${__("(estimé)")}` : suggestion,
-					prix: row.prix_suggere,
-				};
-			});
-		const dialog = new frappe.ui.Dialog({
-			title: __("Mettre à jour la liste de prix"),
-			size: "extra-large",
-			fields: [
-				{
-					fieldname: "liste_prix",
-					fieldtype: "Link",
-					options: "Price List",
-					label: __("Liste de prix"),
-					default: frm.doc.liste_prix,
-					read_only: 1,
-				},
-				{
-					fieldname: "aide",
-					fieldtype: "HTML",
-					options: `<p class="text-muted">${__(
-						"Cochez les articles à mettre à jour et corrigez le prix si besoin. Rien n'est écrit pour les lignes non cochées. Un coût estimé n'est pas définitif : ses lignes ne sont pas cochées d'office."
-					)}</p>`,
-				},
-				{
-					fieldname: "rows",
-					fieldtype: "Table",
-					label: __("Prix suggérés"),
-					cannot_add_rows: true,
-					cannot_delete_rows: true,
-					in_place_edit: true,
-					data: rows,
-					fields: [
-						{
-							fieldname: "item_code",
-							fieldtype: "Link",
-							options: "Item",
-							label: __("Article"),
-							in_list_view: 1,
-							read_only: 1,
-							columns: 2,
-						},
-						{
-							fieldname: "stock_uom",
-							fieldtype: "Link",
-							options: "UOM",
-							label: __("Unité"),
-							in_list_view: 1,
-							read_only: 1,
-							columns: 1,
-						},
-						{
-							fieldname: "source_cout",
-							fieldtype: "Data",
-							label: __("Source"),
-							in_list_view: 1,
-							read_only: 1,
-							columns: 1,
-						},
-						{
-							fieldname: "cout_unitaire",
-							fieldtype: "Currency",
-							options: currency,
-							precision: 6,
-							label: __("Coût de revient"),
-							in_list_view: 1,
-							read_only: 1,
-							columns: 1,
-						},
-						{
-							fieldname: "prix_actuel",
-							fieldtype: "Currency",
-							options: currency,
-							label: __("Prix actuel"),
-							in_list_view: 1,
-							read_only: 1,
-							columns: 1,
-						},
-						{
-							fieldname: "suggestion",
-							fieldtype: "Data",
-							label: __("Prix suggéré"),
-							in_list_view: 1,
-							read_only: 1,
-							columns: 2,
-						},
-						{
-							fieldname: "prix",
-							fieldtype: "Currency",
-							options: currency,
-							label: __("Nouveau prix"),
-							in_list_view: 1,
-							columns: 2,
-						},
-					],
-				},
-			],
-			primary_action_label: __("Mettre à jour"),
-			primary_action() {
-				const chosen = dialog.fields_dict.rows.grid.get_selected_children();
-				if (!chosen.length) {
-					frappe.msgprint(__("Cochez au moins un article."));
-					return;
-				}
-				frappe.call({
-					method: "trade_import.dossier.api.update_prices",
-					args: {
-						dossier: frm.doc.name,
-						prices: chosen.map((row) => ({
-							item_code: row.item_code,
-							rate: row.prix,
-						})),
-					},
-					freeze: true,
-					callback: ({ message }) => {
-						dialog.hide();
-						frappe.show_alert({
-							message: __("{0} prix mis à jour sur {1}", [
-								(message || []).length,
-								frappe.utils.escape_html(frm.doc.liste_prix),
-							]),
-							indicator: "green",
-						});
-						frm.reload_doc();
-					},
-				});
-			},
+	save_first(frm, () =>
+		// The current prices and the warnings are read when the dialog opens, not from the last save.
+		frappe
+			.call({
+				method: "trade_import.dossier.api.get_price_dialog",
+				args: { dossier: frm.doc.name },
+			})
+			.then(({ message }) => open_price_dialog(frm, message || {}))
+	);
+}
+
+function warnings_html(warnings) {
+	const items = Object.entries(warnings || {});
+	if (!items.length) return "";
+	const lines = items
+		.map(
+			([item_code, text]) =>
+				`<li>${frappe.utils.escape_html(item_code)} : ${frappe.utils.escape_html(
+					text
+				)}</li>`
+		)
+		.join("");
+	return `<div class="alert alert-warning"><ul class="mb-0">${lines}</ul></div>`;
+}
+
+function open_price_dialog(frm, info) {
+	const currency = frappe.get_doc(":Company", frm.doc.company)?.default_currency;
+	const current = info.current || {};
+	const rows = (frm.doc.prix || [])
+		.filter((row) => flt(row.prix_suggere) > 0)
+		.map((row, index) => {
+			const estimated = row.source_cout === SOURCE_ESTIMATE;
+			const suggestion = format_currency(row.prix_suggere, currency);
+			return {
+				name: `prix-${index + 1}`,
+				idx: index + 1,
+				// An estimated cost is not final: the user ticks it knowingly.
+				__checked: estimated ? 0 : 1,
+				item_code: row.item_code,
+				stock_uom: row.stock_uom,
+				source_cout: row.source_cout,
+				cout_unitaire: row.cout_unitaire,
+				prix_actuel: current[row.item_code] ?? row.prix_actuel,
+				suggestion: estimated ? `${suggestion} ${__("(estimé)")}` : suggestion,
+				prix: row.prix_suggere,
+			};
 		});
-		dialog.show();
-		// Show the default ticks (__checked) on the rendered rows.
-		const grid = dialog.fields_dict.rows.grid;
-		(grid.grid_rows || []).forEach((row) => row.refresh_check());
+	const dialog = new frappe.ui.Dialog({
+		title: __("Mettre à jour la liste de prix"),
+		size: "extra-large",
+		fields: [
+			{
+				fieldname: "liste_prix",
+				fieldtype: "Link",
+				options: "Price List",
+				label: __("Liste de prix"),
+				default: frm.doc.liste_prix,
+				read_only: 1,
+			},
+			{
+				fieldname: "aide",
+				fieldtype: "HTML",
+				options: `<p class="text-muted">${__(
+					"Les prix sont par unité de stock de l'article. Cochez les articles à mettre à jour et corrigez le prix si besoin. Rien n'est écrit pour les lignes non cochées. Un coût estimé n'est pas définitif : ses lignes ne sont pas cochées d'office."
+				)}</p>${warnings_html(info.warnings)}`,
+			},
+			{
+				fieldname: "rows",
+				fieldtype: "Table",
+				label: __("Prix suggérés"),
+				cannot_add_rows: true,
+				cannot_delete_rows: true,
+				in_place_edit: true,
+				data: rows,
+				fields: [
+					{
+						fieldname: "item_code",
+						fieldtype: "Link",
+						options: "Item",
+						label: __("Article"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 2,
+					},
+					{
+						fieldname: "stock_uom",
+						fieldtype: "Link",
+						options: "UOM",
+						label: __("Unité de stock"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 1,
+					},
+					{
+						fieldname: "source_cout",
+						fieldtype: "Data",
+						label: __("Source"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 1,
+					},
+					{
+						fieldname: "cout_unitaire",
+						fieldtype: "Currency",
+						options: currency,
+						precision: 6,
+						label: __("Coût de revient"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 1,
+					},
+					{
+						fieldname: "prix_actuel",
+						fieldtype: "Currency",
+						options: currency,
+						label: __("Prix actuel"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 1,
+					},
+					{
+						fieldname: "suggestion",
+						fieldtype: "Data",
+						label: __("Prix suggéré"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 2,
+					},
+					{
+						fieldname: "prix",
+						fieldtype: "Currency",
+						options: currency,
+						label: __("Nouveau prix"),
+						in_list_view: 1,
+						columns: 2,
+					},
+				],
+			},
+		],
+		primary_action_label: __("Mettre à jour"),
+		primary_action() {
+			const chosen = dialog.fields_dict.rows.grid.get_selected_children();
+			if (!chosen.length) {
+				frappe.msgprint(__("Cochez au moins un article."));
+				return;
+			}
+			frappe.call({
+				method: "trade_import.dossier.api.update_prices",
+				args: {
+					dossier: frm.doc.name,
+					prices: chosen.map((row) => ({
+						item_code: row.item_code,
+						rate: row.prix,
+					})),
+				},
+				freeze: true,
+				callback: ({ message }) => {
+					const result = message || {};
+					dialog.hide();
+					frappe.show_alert({
+						message: __("{0} prix mis à jour sur {1}", [
+							(result.item_prices || []).length,
+							frappe.utils.escape_html(frm.doc.liste_prix),
+						]),
+						indicator: "green",
+					});
+					const warnings = warnings_html(result.warnings);
+					if (warnings) {
+						frappe.msgprint({
+							title: __("Prix dans une autre unité"),
+							message: warnings,
+							indicator: "orange",
+						});
+					}
+					frm.reload_doc();
+				},
+			});
+		},
 	});
+	dialog.show();
+	// Show the default ticks (__checked) on the rendered rows.
+	const grid = dialog.fields_dict.rows.grid;
+	(grid.grid_rows || []).forEach((row) => row.refresh_check());
 }

@@ -224,7 +224,13 @@ def close_dossier(dossier: str) -> None:
 
 
 @frappe.whitelist()
-def update_prices(dossier: str, prices: list[dict] | str) -> list[str]:
+def get_price_dialog(dossier: str) -> dict:
+	"""The current prices and the warnings the update dialog shows, read when it opens."""
+	return pricing.price_dialog(dossier)
+
+
+@frappe.whitelist()
+def update_prices(dossier: str, prices: list[dict] | str) -> dict:
 	"""Write the ticked suggested prices to the Dossier's selling price list (the update dialog)."""
 	if isinstance(prices, str):
 		prices = json.loads(prices)

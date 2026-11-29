@@ -1049,8 +1049,8 @@ class TestSuggestedPrices(PriceTestCase):
 class TestPriceUpdate(PriceTestCase):
 	def test_only_the_ticked_rows_are_written(self):
 		dossier = self.priced_groupage()
-		names = api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
-		self.assertEqual(len(names), 1)
+		result = api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+		self.assertEqual((len(result["item_prices"]), result["warnings"]), (1, {}))
 		self.assertEqual(self.prices_of("_Test DI Vente", self.item_code), [39.34])
 		self.assertEqual(self.prices_of("_Test DI Vente", ITEM_B), [])
 		dossier.reload()
@@ -1060,7 +1060,7 @@ class TestPriceUpdate(PriceTestCase):
 		dossier = self.priced_groupage()
 		first = api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
 		second = api.update_prices(dossier.name, frappe.as_json([{"item_code": self.item_code, "rate": 40}]))
-		self.assertEqual(first, second)
+		self.assertEqual(first["item_prices"], second["item_prices"])
 		self.assertEqual(self.prices_of("_Test DI Vente", self.item_code), [40])
 
 	def test_nothing_is_written_on_its_own(self):
@@ -1113,7 +1113,7 @@ class TestPriceUpdate(PriceTestCase):
 		user = make_user("_test_di_import@example.com", "Responsable Import", case=self)
 		self.assertFalse(frappe.has_permission("Item Price", "create", user=user))
 		with as_user(user):
-			(name,) = api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.25}])
+			(name,) = api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.25}])["item_prices"]
 		self.assertEqual(frappe.db.get_value("Item Price", name, ["owner", "price_list_rate"]), (user, 79.25))
 
 	def test_a_purchase_manager_cannot_update_prices(self):
@@ -1185,3 +1185,41 @@ class TestWhichItemPrice(PriceTestCase):
 		api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
 		self.assertEqual(self.prices_of(dossier.liste_prix, self.item_code), [39.34])
 		self.assertEqual(frappe.db.get_value("Item Price", price.name, "price_list_rate"), 39.34)
+
+
+class TestOtherUnits(PriceTestCase):
+	"""The suggested price is per stock unit: a list or a price that would read it for another unit."""
+
+	def carton_price(self, price_list, rate):
+		if not frappe.db.exists("UOM", CARTON):
+			frappe.get_doc({"doctype": "UOM", "uom_name": CARTON}).insert(ignore_permissions=True)
+		item = frappe.get_doc("Item", self.item_code)
+		if not any(row.uom == CARTON for row in item.uoms):
+			item.append("uoms", {"uom": CARTON, "conversion_factor": 10})
+			item.save(ignore_permissions=True)
+		return self.item_price(self.item_code, price_list, rate, uom=CARTON)
+
+	def test_a_list_with_one_price_for_every_unit_is_refused(self):
+		dossier = self.priced_groupage()
+		other = self.price_list("_Test DI Vente 2")
+		frappe.db.set_value("Price List", other, "price_not_uom_dependent", 1)
+		dossier.reload()
+		dossier.liste_prix = other
+		with self.assertRaisesRegex(frappe.ValidationError, "unité de stock"):
+			dossier.save()
+		frappe.db.set_value("Dossier Importation", dossier.name, "liste_prix", other)  # chosen before
+		with self.assertRaisesRegex(frappe.ValidationError, "unité de stock"):
+			api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+		self.assertEqual(frappe.db.count("Item Price", {"price_list": other}), 0)
+
+	def test_a_carton_price_is_kept_and_reported(self):
+		dossier = self.priced_groupage()
+		carton = self.carton_price(dossier.liste_prix, 380)
+		warning = f"Un prix existe aussi en {CARTON} sur cette liste : il reste en vigueur pour les ventes en {CARTON}."
+		self.assertEqual(api.get_price_dialog(dossier.name)["warnings"], {self.item_code: warning})
+		result = api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+		self.assertEqual(result["warnings"], {self.item_code: warning})
+		self.assertEqual(
+			frappe.db.get_value("Item Price", carton.name, ["uom", "price_list_rate"]), (CARTON, 380)
+		)
+		self.assertEqual(sorted(self.prices_of(dossier.liste_prix, self.item_code)), [39.34, 380])
