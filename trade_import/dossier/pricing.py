@@ -609,6 +609,9 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 					"L'article {0} a déjà sur cette liste un prix daté qui commence aujourd'hui : modifiez-le dans la liste de prix."
 				).format(frappe.bold(code))
 			)
+	# An import manager writes through the Dossier (ERPNext gives Item Price to its master managers
+	# only, see access); any other user writes with their own Item Price rights and User Permissions.
+	manager = access.is_import_manager()
 	written = []
 	for code, row, rate in checked:
 		hit = current.get(code)
@@ -629,11 +632,13 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 					"valid_from": today,
 				}
 			)
-		# access.require_price_update() is the gate: ERPNext gives Item Price to its master managers only
-		price.save(ignore_permissions=True)
+		price.save(ignore_permissions=manager)
 		written.append(price.name)
 	warnings = other_unit_warnings({code: row.stock_uom for code, row, _rate in checked}, doc.liste_prix)
-	# show the new current prices on the Dossier (a closed Dossier keeps its status)
+	# Show the new current prices on the Dossier (a closed Dossier keeps its status). Read on the
+	# Dossier is enough, write is not required: this save takes nothing from the caller (a linked
+	# save ignores every user input) and only recomputes the server's figures, as a receipt or a
+	# voucher of the Dossier already does for whoever submits it.
 	doc.flags.from_linked_document = True
 	doc.save(ignore_permissions=True)
 	return {"item_prices": written, "warnings": warnings}

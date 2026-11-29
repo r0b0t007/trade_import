@@ -1116,6 +1116,31 @@ class TestPriceUpdate(PriceTestCase):
 			(name,) = api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.25}])["item_prices"]
 		self.assertEqual(frappe.db.get_value("Item Price", name, ["owner", "price_list_rate"]), (user, 79.25))
 
+	def test_a_user_who_manages_prices_writes_with_their_own_rights(self):
+		dossier = self.priced_groupage()
+		other = self.price_list("_Test DI Vente 2")
+		user = make_user(
+			"_test_di_price_manager@example.com", "Purchase User", "Sales Master Manager", case=self
+		)
+		permission = frappe.get_doc(
+			{
+				"doctype": "User Permission",
+				"user": user,
+				"allow": "Price List",
+				"for_value": other,
+				"apply_to_all_doctypes": 0,
+				"applicable_for": "Item Price",
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "User Permission", permission.name, force=True)
+		self.addCleanup(frappe.clear_cache, user=user)
+		frappe.clear_cache(user=user)
+		self.assertTrue(frappe.has_permission("Item Price", "create", user=user))
+		self.assertTrue(frappe.has_permission("Dossier Importation", "read", doc=dossier.name, user=user))
+		with as_user(user), self.assertRaises(frappe.PermissionError):
+			api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.25}])
+		self.assertEqual(frappe.db.count("Item Price", {"price_list": "_Test DI Vente"}), 0)
+
 	def test_a_purchase_manager_cannot_update_prices(self):
 		dossier = self.priced_groupage()
 		with as_user(make_user("_test_di_purchase_manager@example.com", "Purchase Manager", case=self)):
