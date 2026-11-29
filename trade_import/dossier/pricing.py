@@ -532,7 +532,7 @@ def other_unit_warnings(stock_uoms: dict[str, str], price_list: str | None) -> d
 
 
 def price_dialog(dossier: str) -> dict:
-	"""What the update dialog shows when it opens, read fresh: current price HT and warnings per item."""
+	"""What the update dialog shows when it opens, read fresh: current prices HT, warnings per item, tax warning."""
 	doc = frappe.get_doc("Dossier Importation", dossier)
 	doc.check_permission("read")
 	stock_uoms = {row.item_code: row.stock_uom for row in doc.get("prix") or []}
@@ -544,7 +544,24 @@ def price_dialog(dossier: str) -> dict:
 			for code in stock_uoms
 		},
 		"warnings": other_unit_warnings(stock_uoms, doc.get("liste_prix")),
+		"tax_warning": tax_included_warning(doc.company),
 	}
+
+
+def tax_included_warning(company: str) -> str | None:
+	"""A warning when the company's default sales tax template has a tax included in the price.
+
+	ERPNext would then read the list's prices as including that tax; the suggested prices are HT.
+	"""
+	template = frappe.db.get_value(
+		"Sales Taxes and Charges Template", {"company": company, "is_default": 1, "disabled": 0}, "name"
+	)
+	if template and frappe.db.exists(
+		"Sales Taxes and Charges",
+		{"parenttype": "Sales Taxes and Charges Template", "parent": template, "included_in_print_rate": 1},
+	):
+		return _("La taxe de vente par défaut est incluse dans le prix : ces prix HT seraient lus TTC.")
+	return None
 
 
 def update_prices(dossier: str, prices: list[dict]) -> dict:

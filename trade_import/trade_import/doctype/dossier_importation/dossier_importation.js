@@ -518,6 +518,11 @@ function warnings_html(warnings) {
 	return `<div class="alert alert-warning"><ul class="mb-0">${lines}</ul></div>`;
 }
 
+function tax_warning_html(text) {
+	if (!text) return "";
+	return `<div class="alert alert-warning">${frappe.utils.escape_html(text)}</div>`;
+}
+
 function open_price_dialog(frm, info) {
 	const currency = frappe.get_doc(":Company", frm.doc.company)?.default_currency;
 	const current = info.current || {};
@@ -556,13 +561,13 @@ function open_price_dialog(frm, info) {
 				fieldname: "aide",
 				fieldtype: "HTML",
 				options: `<p class="text-muted">${__(
-					"Les prix sont par unité de stock de l'article. Cochez les articles à mettre à jour et corrigez le prix si besoin. Rien n'est écrit pour les lignes non cochées. Un coût estimé n'est pas définitif : ses lignes ne sont pas cochées d'office."
-				)}</p>${warnings_html(info.warnings)}`,
+					"Les prix sont HT, par unité de stock de l'article. Cochez les articles à mettre à jour et corrigez le prix si besoin. Rien n'est écrit pour les lignes non cochées. Un coût estimé n'est pas définitif : ses lignes ne sont pas cochées d'office."
+				)}</p>${tax_warning_html(info.tax_warning)}${warnings_html(info.warnings)}`,
 			},
 			{
 				fieldname: "rows",
 				fieldtype: "Table",
-				label: __("Prix suggérés"),
+				label: __("Prix suggérés HT"),
 				cannot_add_rows: true,
 				cannot_delete_rows: true,
 				in_place_edit: true,
@@ -608,7 +613,7 @@ function open_price_dialog(frm, info) {
 						fieldname: "prix_actuel",
 						fieldtype: "Currency",
 						options: currency,
-						label: __("Prix actuel"),
+						label: __("Prix actuel HT"),
 						in_list_view: 1,
 						read_only: 1,
 						columns: 1,
@@ -616,7 +621,7 @@ function open_price_dialog(frm, info) {
 					{
 						fieldname: "suggestion",
 						fieldtype: "Data",
-						label: __("Prix suggéré"),
+						label: __("Prix suggéré HT"),
 						in_list_view: 1,
 						read_only: 1,
 						columns: 2,
@@ -625,7 +630,7 @@ function open_price_dialog(frm, info) {
 						fieldname: "prix",
 						fieldtype: "Currency",
 						options: currency,
-						label: __("Nouveau prix"),
+						label: __("Nouveau prix HT"),
 						in_list_view: 1,
 						columns: 2,
 					},

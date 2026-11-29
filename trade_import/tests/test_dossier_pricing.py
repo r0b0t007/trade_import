@@ -1223,3 +1223,51 @@ class TestOtherUnits(PriceTestCase):
 			frappe.db.get_value("Item Price", carton.name, ["uom", "price_list_rate"]), (CARTON, 380)
 		)
 		self.assertEqual(sorted(self.prices_of(dossier.liste_prix, self.item_code)), [39.34, 380])
+
+
+class TestPricesExcludingTax(PriceTestCase):
+	def test_the_prices_are_labelled_excluding_tax(self):
+		meta = frappe.get_meta("Dossier Importation Prix")
+		self.assertEqual(
+			(meta.get_label("prix_actuel"), meta.get_label("prix_suggere")),
+			("Prix actuel HT", "Prix suggéré HT"),
+		)
+
+	def test_a_default_sales_tax_included_in_the_price_is_reported(self):
+		dossier = self.priced_groupage()
+		self.assertIsNone(api.get_price_dialog(dossier.name)["tax_warning"])
+		parent = frappe.db.get_value(
+			"Account", {"company": self.company, "is_group": 1, "root_type": "Liability"}, "name"
+		)
+		account = frappe.get_doc(
+			{
+				"doctype": "Account",
+				"account_name": "_Test DI TVA",
+				"parent_account": parent,
+				"company": self.company,
+				"account_type": "Tax",
+				"tax_rate": 20,
+			}
+		).insert(ignore_permissions=True)
+		template = frappe.get_doc(
+			{
+				"doctype": "Sales Taxes and Charges Template",
+				"title": "_Test DI TVA",
+				"company": self.company,
+				"is_default": 1,
+				"taxes": [
+					{
+						"charge_type": "On Net Total",
+						"account_head": account.name,
+						"description": "TVA",
+						"rate": 20,
+					}
+				],
+			}
+		).insert(ignore_permissions=True)
+		self.assertIsNone(api.get_price_dialog(dossier.name)["tax_warning"])  # tax added on top
+		frappe.db.set_value("Sales Taxes and Charges", template.taxes[0].name, "included_in_print_rate", 1)
+		self.assertEqual(
+			api.get_price_dialog(dossier.name)["tax_warning"],
+			"La taxe de vente par défaut est incluse dans le prix : ces prix HT seraient lus TTC.",
+		)

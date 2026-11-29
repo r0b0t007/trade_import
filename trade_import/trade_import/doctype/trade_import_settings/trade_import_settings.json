@@ -42,7 +42,7 @@
    "label": "Prix de vente suggérés"
   },
   {
-   "description": "Proposé sur chaque nouveau dossier. Prix suggéré = coût de revient unitaire × (1 + taux / 100).",
+   "description": "Proposé sur chaque nouveau dossier. Prix suggéré HT par unité de stock = coût de revient unitaire × (1 + taux / 100).",
    "fieldname": "taux_marge_defaut",
    "fieldtype": "Percent",
    "label": "Taux de marge par défaut (%)"
@@ -71,7 +71,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-11-29 18:00:00",
+ "modified": "2026-11-29 20:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Trade Import Settings",
