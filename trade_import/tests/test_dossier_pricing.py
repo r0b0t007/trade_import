@@ -27,7 +27,7 @@ class PricingTestCase(CostTestCase):
 			).insert(ignore_permissions=True)
 		self.addCleanup(frappe.clear_document_cache, "Item", ITEM_B)
 
-	def groupage(self, estimates=True, ordered_a=100):
+	def groupage(self, estimates=True, ordered_a=100, weight_b=4):
 		"""A: 100 x 2.5 EUR at 10.8 (2700, 1 kg/unit); B: 10 x 5 EUR at 10.8 (540, 4 kg/unit); estimates 150 + 300.
 
 		With `ordered_a` above 100, the order of A is larger and the Dossier line holds 100 of it.
@@ -35,7 +35,9 @@ class PricingTestCase(CostTestCase):
 		frappe.db.set_value(
 			"Item", self.item_code, {"weight_per_unit": 1, "weight_uom": "Kg", "volume_par_unite": 0}
 		)
-		frappe.db.set_value("Item", ITEM_B, {"weight_per_unit": 4, "weight_uom": "Kg", "volume_par_unite": 0})
+		frappe.db.set_value(
+			"Item", ITEM_B, {"weight_per_unit": weight_b, "weight_uom": "Kg", "volume_par_unite": 0}
+		)
 		frappe.clear_document_cache("Item", self.item_code)
 		frappe.clear_document_cache("Item", ITEM_B)
 		dossier = self.dossier()
@@ -347,6 +349,71 @@ class TestActualOnlyWhenComplete(PricingTestCase):
 		self.cost_invoice(dossier, ("Fret international", 150), ("Assurance", 50))
 		self.post_voucher(dossier)
 		self.assertEqual(self.costing(dossier), [(self.item_code, 100, 2700, 500, 32.0, "Réel")])
+
+
+class TestActualRule(PricingTestCase):
+	"""Réel: every received row is listed by every submitted voucher of the Dossier, and no cost is pending."""
+
+	def test_a_lot_received_after_the_first_voucher_stays_estimated_after_the_second(self):
+		dossier = self.receive_groupage(self.groupage(ordered_a=150))
+		self.invoice_and_voucher(dossier)
+		self.line(dossier, self.item_code).qty = 150
+		dossier.save()
+		(third,) = api.create_receipts(dossier.name)  # 50 at 10.8 (1350, 50 kg)
+		frappe.get_doc("Purchase Receipt", third).submit()
+		dossier.reload()
+		self.cost_invoice(dossier, ("Droits de douane", 54))
+		second = self.post_voucher(dossier)
+		self.assertEqual(len(second.items), 4)  # the third lot is in the second voucher only
+		# A, estimated: freight 140 by weight 150 / 40 -> 110.53, duties 385 by value 4120 / 540 -> 340.39
+		# B, posted: 94 + 6.26 (54 by value over 1650 / 1120 / 1350 / 540)
+		self.assertEqual(
+			self.costing(dossier),
+			[
+				(self.item_code, 150, 4120, 450.92, 30.4728, "Estimé"),
+				(ITEM_B, 10, 540, 100.26, 64.026, "Réel"),
+			],
+		)
+
+	def test_an_expected_cost_not_invoiced_yet_keeps_the_items_estimated(self):
+		dossier = self.groupage()
+		dossier.append("frais", {"type_frais": "Assurance", "montant_estime": 30})  # by value
+		dossier.save()
+		dossier = self.receive_groupage(dossier)
+		self.invoice_and_voucher(dossier)  # freight and duties posted, insurance expected
+		# insurance 30 by value 2770 / 540 -> 25.11 / 4.89 on top of 377 / 94
+		figures = [(self.item_code, 100, 2770, 402.11, 31.7211), (ITEM_B, 10, 540, 98.89, 63.889)]
+		self.assertEqual(self.costing(dossier), [(*row, "Estimé") for row in figures])
+		self.cost_invoice(dossier, ("Assurance", 30))
+		self.post_voucher(dossier)  # 30 by value over 1650 / 1120 / 540 -> 14.96 / 10.15 / 4.89
+		self.assertEqual(self.costing(dossier), [(*row, "Réel") for row in figures])
+
+	def test_an_expected_cost_set_to_zero_no_longer_holds_the_items(self):
+		dossier = self.groupage()
+		dossier.append("frais", {"type_frais": "Assurance", "montant_estime": 30})
+		dossier.save()
+		dossier = self.receive_groupage(dossier)
+		self.invoice_and_voucher(dossier)
+		self.assertEqual([row.source_cout for row in dossier.prix], ["Estimé", "Estimé"])
+		next(row for row in dossier.frais if row.type_frais == "Assurance").montant_estime = 0
+		dossier.save()
+		self.assertEqual(
+			self.costing(dossier),
+			[(self.item_code, 100, 2770, 377, 31.47, "Réel"), (ITEM_B, 10, 540, 94, 63.40, "Réel")],
+		)
+
+	def test_a_row_with_a_zero_share_is_listed_by_the_voucher_and_counts_as_covered(self):
+		dossier = self.receive_groupage(self.groupage(estimates=False, weight_b=0))
+		self.cost_invoice(dossier, ("Fret international", 140))  # by weight: 60 / 40 / 0 kg
+		voucher = self.post_voucher(dossier)
+		self.assertEqual(
+			sorted((row.item_code, flt(row.applicable_charges)) for row in voucher.items),
+			sorted([(self.item_code, 84), (self.item_code, 56), (ITEM_B, 0)]),
+		)
+		self.assertEqual(
+			self.costing(dossier),
+			[(self.item_code, 100, 2770, 140, 29.1, "Réel"), (ITEM_B, 10, 540, 0, 54, "Réel")],
+		)
 
 
 class TestGoodsInvoice(PricingTestCase):

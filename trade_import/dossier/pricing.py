@@ -132,10 +132,21 @@ def _posted_rows(doc) -> list[frappe._dict]:
 	difference, rounding): total = valuation_rate x stock_qty, rounded to the currency, the value the
 	row entered the stock at; charges = item_tax_amount (the receipt's own valuation charges) +
 	landed_cost_voucher_amount (ERPNext keeps it equal to the applicable charges of the submitted
-	vouchers on the row); goods = total - charges. `in_voucher`: a submitted voucher of this Dossier
-	lists the row.
+	vouchers on the row, a voucher made outside the Dossier included); goods = total - charges.
+
+	`covered`: every submitted voucher of this Dossier lists the row. A row listed by a later voucher
+	only (a lot received after the first one) never got the earlier vouchers' costs. A voucher of
+	the Dossier lists every received stock row, a row with a zero share included (`costs._voucher_plan`
+	keys the shares by every row), so a zero share does not leave a row uncovered.
 	"""
-	if doc.is_new() or not costs._has_submitted_voucher(doc.name):
+	if doc.is_new():
+		return []
+	vouchers = set(
+		frappe.get_all(
+			"Landed Cost Voucher", filters={"dossier_importation": doc.name, "docstatus": 1}, pluck="name"
+		)
+	)
+	if not vouchers:
 		return []
 	rows = {row.purchase_receipt_item: row for row in costs.stock_reception_lines(doc)}
 	if not rows:
@@ -159,18 +170,20 @@ def _posted_rows(doc) -> list[frappe._dict]:
 	)
 	voucher = frappe.qb.DocType("Landed Cost Voucher")
 	voucher_item = frappe.qb.DocType("Landed Cost Item")
-	in_voucher = set(
+	listed: dict[str, set[str]] = {}
+	for entry in (
 		frappe.qb.from_(voucher_item)
 		.join(voucher)
 		.on(voucher_item.parent == voucher.name)
-		.select(voucher_item.purchase_receipt_item)
+		.select(voucher_item.purchase_receipt_item, voucher.name.as_("voucher"))
 		.where(
 			(voucher.docstatus == 1)
 			& (voucher.dossier_importation == doc.name)
 			& (voucher_item.purchase_receipt_item.isin(list(rows)))
 		)
-		.run(pluck=True)
-	)
+		.run(as_dict=True)
+	):
+		listed.setdefault(entry.purchase_receipt_item, set()).add(entry.voucher)
 	precision = frappe.get_precision("Purchase Receipt Item", "base_net_amount")
 	posted = []
 	for entry in entries:
@@ -183,35 +196,43 @@ def _posted_rows(doc) -> list[frappe._dict]:
 				stock_qty=flt(entry.stock_qty),
 				goods=flt(total - charges, precision),
 				charges=charges,
-				in_voucher=entry.name in in_voucher,
+				covered=listed.get(entry.name, set()) == vouchers,
 			)
 		)
 	return posted
 
 
-def _nothing_left_to_post(doc) -> bool:
-	"""Every cost line's actual amount is posted (equal at the field precision)."""
-	return all(
-		flt(line.montant_reel, line.precision("montant_reel"))
-		== flt(line.montant_comptabilise, line.precision("montant_reel"))
-		for line in doc.get("frais") or []
-	)
+def _nothing_pending(doc) -> bool:
+	"""No cost line of the Dossier is pending.
 
-
-def _is_complete(lines: list, posted: list[frappe._dict], nothing_left: bool, precision: int) -> bool:
-	"""An item's actual cost is complete, so it is the one to price from.
-
-	The Dossier has nothing left to post, every item line of the item is fully received, and every
-	received row of it is posted: a submitted voucher of this Dossier lists it, or the item takes no
-	charges at all (nothing to split onto it). A lot received after the voucher, or a cost invoice not
-	yet posted, leaves the item on its estimate.
+	A line is pending when its actual amount is not posted in full (`montant_reel` differs from
+	`montant_comptabilise` at the field precision), or when it expects a cost (an estimate above
+	zero) that is not invoiced yet. To drop an expected cost that will never come, the user sets its
+	estimate to zero.
 	"""
-	if not nothing_left or not posted:
+	for line in doc.get("frais") or []:
+		precision = line.precision("montant_reel")
+		actual = flt(line.montant_reel, precision)
+		if actual != flt(line.montant_comptabilise, precision):
+			return False
+		if not actual and flt(line.montant_estime, line.precision("montant_estime")) > 0:
+			return False
+	return True
+
+
+def _is_complete(lines: list, posted: list[frappe._dict], nothing_pending: bool) -> bool:
+	"""An item's actual cost is complete, so it is the one to price from ("Réel").
+
+	Nothing is pending on the Dossier's cost lines (`_nothing_pending`), every item line of the item
+	is fully received, and every received row of it is covered by every submitted voucher of the
+	Dossier (`_posted_rows`). A lot received after a voucher, a cost invoice not yet posted or an
+	expected cost not invoiced yet leaves the item on its estimate.
+	"""
+	if not nothing_pending or not posted:
 		return False
 	if any(flt(line.received_qty, 6) < flt(line.qty, 6) for line in lines):
 		return False
-	no_charges = not flt(sum(flt(line.part_frais_estimee) for line in lines), precision)
-	return no_charges or all(entry.in_voucher for entry in posted)
+	return all(entry.covered for entry in posted)
 
 
 def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict]) -> None:
@@ -245,8 +266,7 @@ def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict
 		if receipts
 		else {}
 	)
-	nothing_left = _nothing_left_to_post(doc)
-	charges_precision = frappe.get_precision("Dossier Importation Article", "part_frais_estimee")
+	nothing_pending = _nothing_pending(doc)
 	existing: dict[str, object] = {}
 	for row in doc.get("prix") or []:
 		existing.setdefault(row.item_code, row)  # a second or hand-added row of an item is dropped
@@ -254,7 +274,7 @@ def _set_item_rows(doc, costed: set[str], basis: dict, posted: list[frappe._dict
 	for code in codes:
 		lines = [row for row in doc.articles if row.item_code == code]
 		actual = [entry for entry in posted if entry.item_code == code]
-		if _is_complete(lines, actual, nothing_left, charges_precision):
+		if _is_complete(lines, actual, nothing_pending):
 			qty = sum(entry.stock_qty for entry in actual)
 			goods = sum(entry.goods for entry in actual)
 			charges = sum(entry.charges for entry in actual)
