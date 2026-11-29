@@ -617,9 +617,35 @@ def price_dialog(dossier: str) -> dict:
 			code: flt(current[code].price_list_rate, precision) if code in current else 0
 			for code in stock_uoms
 		},
-		"warnings": other_unit_warnings(stock_uoms, price_list, rows),
+		"warnings": merge_warnings(
+			other_unit_warnings(stock_uoms, price_list, rows),
+			_dated_warnings(stock_uoms, price_list, rows),
+		),
 		"tax_warning": tax_included_warning(doc.company),
 	}
+
+
+def _dated_warnings(stock_uoms: dict[str, str], price_list: str | None, rows: list) -> dict[str, str]:
+	"""Item -> the dated-price warning the update would return for it (`dated_warning`)."""
+	if not stock_uoms or not price_list:
+		return {}
+	by_item = _by_item(rows)
+	current = current_prices(stock_uoms, price_list, rows)
+	today = getdate()
+	warnings = {}
+	for code, uom in stock_uoms.items():
+		warning, _start = dated_warning(by_item.get(code, []), uom, current.get(code), today)
+		if warning:
+			warnings[code] = warning
+	return warnings
+
+
+def merge_warnings(first: dict[str, str], second: dict[str, str]) -> dict[str, str]:
+	"""Item -> its warnings joined, `first` before `second`."""
+	merged = dict(first)
+	for code, warning in second.items():
+		merged[code] = f"{merged[code]} {warning}" if code in merged else warning
+	return merged
 
 
 def tax_included_warning(company: str) -> str | None:
@@ -740,9 +766,7 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 			)
 		price.save(ignore_permissions=manager)
 		written.append(price.name)
-	warnings = other_unit_warnings(stock_uoms, doc.liste_prix, rows)
-	for code, warning in dated.items():
-		warnings[code] = f"{warnings[code]} {warning}" if code in warnings else warning
+	warnings = merge_warnings(other_unit_warnings(stock_uoms, doc.liste_prix, rows), dated)
 	# Show the new current prices on the Dossier (a closed Dossier keeps its status). Read on the
 	# Dossier is enough, write is not required: this save takes nothing from the caller (a linked
 	# save ignores every user input) and only recomputes the server's figures, as a receipt or a

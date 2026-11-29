@@ -1287,6 +1287,41 @@ class TestDatedPrices(PriceTestCase):
 		start = frappe.utils.formatdate(add_days(nowdate(), 10))
 		self.assertEqual(result["warnings"][self.item_code], f"Un prix daté le remplace à partir du {start}.")
 
+	def test_the_dialog_warns_of_a_promotion_in_force_without_a_base_price(self):
+		dossier = self.priced_groupage()
+		self.promotion(dossier)
+		end = frappe.utils.formatdate(add_days(nowdate(), 5))
+		start = frappe.utils.formatdate(add_days(nowdate(), 6))
+		self.assertEqual(
+			api.get_price_dialog(dossier.name)["warnings"],
+			{
+				self.item_code: f"Une promotion est en cours jusqu'au {end} : le nouveau prix s'applique à partir du {start}."
+			},
+		)
+
+	def test_the_dialog_warns_of_a_dated_price_that_wins_or_starts_later(self):
+		dossier = self.priced_groupage()
+		self.item_price(self.item_code, dossier.liste_prix, 35, valid_from=add_days(nowdate(), -30))
+		self.promotion(dossier)
+		end = frappe.utils.formatdate(add_days(nowdate(), 5))
+		self.assertEqual(
+			api.get_price_dialog(dossier.name)["warnings"],
+			{self.item_code: f"Un prix daté prime jusqu'au {end}."},
+		)
+		self.item_price(self.item_code, dossier.liste_prix, 45, valid_from=add_days(nowdate(), 10))
+		later = frappe.utils.formatdate(add_days(nowdate(), 10))
+		self.assertEqual(
+			api.get_price_dialog(dossier.name)["warnings"],
+			{
+				self.item_code: f"Un prix daté prime jusqu'au {end}. Un prix daté le remplace à partir du {later}."
+			},
+		)
+
+	def test_the_dialog_has_no_dated_warning_for_a_plain_price(self):
+		dossier = self.priced_groupage()
+		self.item_price(self.item_code, dossier.liste_prix, 35, valid_from=add_days(nowdate(), -30))
+		self.assertEqual(api.get_price_dialog(dossier.name)["warnings"], {})
+
 	def test_the_current_price_during_a_promotion_is_the_promotions(self):
 		dossier = self.priced_groupage()
 		self.item_price(self.item_code, dossier.liste_prix, 35, valid_from=add_days(nowdate(), -30))
