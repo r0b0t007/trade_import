@@ -13,7 +13,7 @@ from datetime import date
 import frappe
 from frappe import _
 from frappe.query_builder.functions import IfNull
-from frappe.utils import cint, flt, getdate
+from frappe.utils import add_days, cint, flt, formatdate, getdate
 
 from trade_import.dossier import access, costs, rules, split
 
@@ -440,36 +440,25 @@ def _list_prices(item_codes: list[str], price_list: str) -> list[frappe._dict]:
 	)
 
 
-def _is_base_price(row: frappe._dict, stock_uom: str, today) -> bool:
-	"""The open-ended price of the stock unit in force today: the one the update may rewrite.
+def _is_stock_unit(row: frappe._dict, stock_uom: str) -> bool:
+	"""A price per stock unit, as ERPNext reads it: an empty unit is the stock unit, a packing unit is not."""
+	return (row.uom or stock_uom) == stock_uom and not cint(row.packing_unit)
 
-	An empty unit is the stock unit, as ERPNext reads it. A price for a packing unit, a price with
-	an end date (a promotion, an expired price) and a price that starts later are not.
-	"""
-	return (
-		(row.uom or stock_uom) == stock_uom
-		and not cint(row.packing_unit)
-		and (not row.valid_from or getdate(row.valid_from) <= today)
-		and not row.valid_upto
+
+def _in_force(row: frappe._dict, today) -> bool:
+	"""The price applies to a sale today."""
+	return (not row.valid_from or getdate(row.valid_from) <= today) and (
+		not row.valid_upto or getdate(row.valid_upto) >= today
 	)
 
 
-def current_prices(stock_uoms: dict[str, str], price_list: str | None) -> dict[str, frappe._dict]:
-	"""Item -> its open-ended Item Price in force today on the list for its stock unit (`_is_base_price`).
+def _in_force_stock_prices(rows: list, stock_uom: str, today) -> list[frappe._dict]:
+	"""The stock-unit prices in force today, in ERPNext's order: the first one is what a sale gets.
 
-	The price the update rewrites, so "Prix actuel" is what the new price replaces. When several
-	qualify, ERPNext's order: the latest `valid_from`, a row with its unit before an empty one,
-	then the last changed.
+	The latest `valid_from`, a row with its unit before an empty one, then the last changed.
 	"""
-	if not stock_uoms or not price_list:
-		return {}
-	today = getdate()
-	rows = [
-		row
-		for row in _list_prices(list(stock_uoms), price_list)
-		if _is_base_price(row, stock_uoms.get(row.item_code), today)
-	]
-	rows.sort(
+	found = [row for row in rows if _is_stock_unit(row, stock_uom) and _in_force(row, today)]
+	found.sort(
 		key=lambda row: (
 			getdate(row.valid_from) if row.valid_from else date.min,
 			bool(row.uom),
@@ -477,14 +466,60 @@ def current_prices(stock_uoms: dict[str, str], price_list: str | None) -> dict[s
 		),
 		reverse=True,
 	)
-	found: dict[str, frappe._dict] = {}
+	return found
+
+
+def _by_item(rows: list) -> dict[str, list[frappe._dict]]:
+	grouped: dict[str, list[frappe._dict]] = {}
 	for row in rows:
-		found.setdefault(row.item_code, row)
+		grouped.setdefault(row.item_code, []).append(row)
+	return grouped
+
+
+def current_prices(
+	stock_uoms: dict[str, str], price_list: str | None, rows: list | None = None
+) -> dict[str, frappe._dict]:
+	"""Item -> its open-ended Item Price in force today on the list for its stock unit.
+
+	The price the update rewrites. A price for a packing unit, a price with an end date (a promotion,
+	an expired price) and a price that starts later are not. When several qualify, ERPNext's order
+	(`_in_force_stock_prices`). `rows`: the list's prices already read (`_list_prices`).
+	"""
+	if not stock_uoms or not price_list:
+		return {}
+	today = getdate()
+	if rows is None:
+		rows = _list_prices(list(stock_uoms), price_list)
+	found: dict[str, frappe._dict] = {}
+	for code, item_rows in _by_item(rows).items():
+		for row in _in_force_stock_prices(item_rows, stock_uoms.get(code), today):
+			if not row.valid_upto:
+				found[code] = row
+				break
+	return found
+
+
+def effective_prices(
+	stock_uoms: dict[str, str], price_list: str | None, rows: list | None = None
+) -> dict[str, frappe._dict]:
+	"""Item -> the stock-unit price a sale gets today on the list: ERPNext's pick, a promotion included."""
+	if not stock_uoms or not price_list:
+		return {}
+	today = getdate()
+	if rows is None:
+		rows = _list_prices(list(stock_uoms), price_list)
+	found: dict[str, frappe._dict] = {}
+	for code, item_rows in _by_item(rows).items():
+		best = _in_force_stock_prices(item_rows, stock_uoms.get(code), today)
+		if best:
+			found[code] = best[0]
 	return found
 
 
 def set_prices(doc) -> None:
 	"""Current and suggested price of each costing row, on the Dossier's price list. Every save.
+
+	Current price = what a sale in the stock unit gets today (`effective_prices`).
 
 	Suggested price = `cout_unitaire` (6 decimals) x (1 + `taux_marge` / 100), only the result
 	rounded to the Item Price precision. A field whose value did not change is left as it is.
@@ -494,7 +529,7 @@ def set_prices(doc) -> None:
 		frappe.db.get_value("Price List", price_list, "currency") if price_list else None
 	) or frappe.get_cached_value("Company", doc.company, "default_currency")
 	precision = price_precision(currency)
-	current = current_prices({row.item_code: row.stock_uom for row in doc.get("prix") or []}, price_list)
+	current = effective_prices({row.item_code: row.stock_uom for row in doc.get("prix") or []}, price_list)
 	for row in doc.get("prix") or []:
 		hit = current.get(row.item_code)
 		values = {
@@ -508,27 +543,52 @@ def set_prices(doc) -> None:
 				row.set(field, value)
 
 
-def _starts_today(item_code: str, stock_uom: str, price_list: str, today) -> bool:
-	"""A price of the stock unit on the list, not tied to a party, batch or packing unit, starts today."""
-	return any(
-		row.uom == stock_uom
-		and not cint(row.packing_unit)
-		and row.valid_from
-		and getdate(row.valid_from) == today
-		for row in _list_prices([item_code], price_list)
-	)
+def dated_warning(rows: list, stock_uom: str, base: frappe._dict | None, today) -> tuple[str | None, object]:
+	"""(warning, start of the new price) for an item, from its price rows on the list.
+
+	Among the stock-unit prices in force, ERPNext sells at the one with the latest `valid_from`.
+	Without an open-ended price in force and with a promotion in force, the new price starts the day
+	after the last promotion ends, so it does not end it. With one, the update rewrites it and a
+	dated price that wins is reported, as is a dated price starting later. The start is None when
+	the new price starts today.
+	"""
+	in_force = _in_force_stock_prices(rows, stock_uom, today)
+	messages = []
+	start = None
+	if base is None:
+		ends = [getdate(row.valid_upto) for row in in_force if row.valid_upto]
+		if ends:
+			start = add_days(max(ends), 1)
+			messages.append(
+				_(
+					"Une promotion est en cours jusqu'au {0} : le nouveau prix s'applique à partir du {1}."
+				).format(formatdate(max(ends)), formatdate(start))
+			)
+	elif in_force and in_force[0].name != base.name and in_force[0].valid_upto:
+		messages.append(_("Un prix daté prime jusqu'au {0}.").format(formatdate(in_force[0].valid_upto)))
+	later = [
+		getdate(row.valid_from)
+		for row in rows
+		if _is_stock_unit(row, stock_uom) and row.valid_from and getdate(row.valid_from) > today
+	]
+	if later:
+		messages.append(_("Un prix daté le remplace à partir du {0}.").format(formatdate(min(later))))
+	return " ".join(messages) or None, start
 
 
-def other_unit_warnings(stock_uoms: dict[str, str], price_list: str | None) -> dict[str, str]:
+def other_unit_warnings(
+	stock_uoms: dict[str, str], price_list: str | None, rows: list | None = None
+) -> dict[str, str]:
 	"""Item -> a warning when the list also has a price of it in another unit that has not expired.
 
 	The update leaves that price as it is: ERPNext keeps reading it for a sale in that unit.
+	`rows`: the list's prices already read (`_list_prices`).
 	"""
 	if not stock_uoms or not price_list:
 		return {}
 	today = getdate()
 	units: dict[str, list[str]] = {}
-	for row in _list_prices(list(stock_uoms), price_list):
+	for row in _list_prices(list(stock_uoms), price_list) if rows is None else rows:
 		unit = row.uom or stock_uoms.get(row.item_code)
 		if unit == stock_uoms.get(row.item_code) or (row.valid_upto and getdate(row.valid_upto) < today):
 			continue
@@ -548,14 +608,16 @@ def price_dialog(dossier: str) -> dict:
 	doc = frappe.get_doc("Dossier Importation", dossier)
 	doc.check_permission("read")
 	stock_uoms = {row.item_code: row.stock_uom for row in doc.get("prix") or []}
-	current = current_prices(stock_uoms, doc.get("liste_prix"))
+	price_list = doc.get("liste_prix")
+	rows = _list_prices(list(stock_uoms), price_list) if stock_uoms and price_list else []
+	current = effective_prices(stock_uoms, price_list, rows)
 	precision = price_precision(frappe.get_cached_value("Company", doc.company, "default_currency"))
 	return {
 		"current": {
 			code: flt(current[code].price_list_rate, precision) if code in current else 0
 			for code in stock_uoms
 		},
-		"warnings": other_unit_warnings(stock_uoms, doc.get("liste_prix")),
+		"warnings": other_unit_warnings(stock_uoms, price_list, rows),
 		"tax_warning": tax_included_warning(doc.company),
 	}
 
@@ -564,6 +626,8 @@ def tax_included_warning(company: str) -> str | None:
 	"""A warning when the company's default sales tax template has a tax included in the price.
 
 	ERPNext would then read the list's prices as including that tax; the suggested prices are HT.
+	It reads the company's default Sales Taxes and Charges Template only: a Tax Rule or a POS Profile
+	can apply another template, which this does not see.
 	"""
 	template = frappe.db.get_value(
 		"Sales Taxes and Charges Template", {"company": company, "is_default": 1, "disabled": 0}, "name"
@@ -580,12 +644,14 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 	"""Write the ticked prices to the Dossier's selling price list.
 
 	Returns {"item_prices": the Item Price names written, "warnings": `other_unit_warnings` of the
-	written items}.
+	written items, plus a warning when a dated price wins over the new one or a promotion in force
+	moves the start of the new price, see `dated_warning`}.
 
 	Called only from the "Mettre à jour la liste de prix" dialog: no hook or job calls it. `prices`
 	holds the ticked rows only, as {"item_code", "rate"}, with the rate the user may have edited.
 	The open-ended Item Price in force today for the item and its stock unit (`current_prices`) is
-	updated, else one is created from today.
+	updated, else one is created from today, or from the day after a promotion in force ends: the
+	update never ends a dated price.
 	"""
 	doc = frappe.get_doc("Dossier Importation", dossier)
 	doc.check_permission("read")
@@ -618,15 +684,35 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 		if rate <= 0:
 			frappe.throw(_("Le prix de l'article {0} doit être supérieur à zéro.").format(frappe.bold(code)))
 		checked.append((code, row, rate))
-	current = current_prices({code: row.stock_uom for code, row, _rate in checked}, doc.liste_prix)
+	stock_uoms = {code: row.stock_uom for code, row, _rate in checked}
+	rows = _list_prices(list(stock_uoms), doc.liste_prix)
+	by_item = _by_item(rows)
+	current = current_prices(stock_uoms, doc.liste_prix, rows)
 	today = getdate()
+	starts = {}
+	dated = {}
 	for code, row, _rate in checked:
-		if code not in current and _starts_today(code, row.stock_uom, doc.liste_prix, today):
-			# a new price from today would be a duplicate of it for ERPNext
+		item_rows = by_item.get(code, [])
+		hit = current.get(code)
+		warning, start = dated_warning(item_rows, row.stock_uom, hit, today)
+		starts[code] = start or today
+		if warning:
+			dated[code] = warning
+		# ERPNext refuses two prices of the same unit and start date, in English: refuse first
+		if hit and hit.uom:
+			continue  # the row keeps its unit and its dates
+		key = getdate(hit.valid_from) if hit and hit.valid_from else None if hit else starts[code]
+		if any(
+			other.uom == row.stock_uom
+			and not cint(other.packing_unit)
+			and (not hit or other.name != hit.name)
+			and (getdate(other.valid_from) if other.valid_from else None) == key
+			for other in item_rows
+		):
 			frappe.throw(
 				_(
-					"L'article {0} a déjà sur cette liste un prix daté qui commence aujourd'hui : modifiez-le dans la liste de prix."
-				).format(frappe.bold(code))
+					"L'article {0} a déjà sur cette liste un prix en {1} qui commence à la même date : modifiez-le dans la liste de prix."
+				).format(frappe.bold(code), row.stock_uom)
 			)
 	# An import manager writes through the Dossier (ERPNext gives Item Price to its master managers
 	# only, see access); any other user writes with their own Item Price rights and User Permissions.
@@ -640,7 +726,8 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 			# an empty unit reads as the stock unit; ERPNext requires one to save the row
 			price.uom = price.uom or row.stock_uom
 		else:
-			# as ERPNext adds a price: from today, so a dated or expired price is never rewritten
+			# as ERPNext adds a price: from today (after a promotion in force), so a dated or expired
+			# price is never rewritten
 			price = frappe.get_doc(
 				{
 					"doctype": "Item Price",
@@ -648,12 +735,14 @@ def update_prices(dossier: str, prices: list[dict]) -> dict:
 					"price_list": doc.liste_prix,
 					"uom": row.stock_uom,
 					"price_list_rate": rate,
-					"valid_from": today,
+					"valid_from": starts[code],
 				}
 			)
 		price.save(ignore_permissions=manager)
 		written.append(price.name)
-	warnings = other_unit_warnings({code: row.stock_uom for code, row, _rate in checked}, doc.liste_prix)
+	warnings = other_unit_warnings(stock_uoms, doc.liste_prix, rows)
+	for code, warning in dated.items():
+		warnings[code] = f"{warnings[code]} {warning}" if code in warnings else warning
 	# Show the new current prices on the Dossier (a closed Dossier keeps its status). Read on the
 	# Dossier is enough, write is not required: this save takes nothing from the caller (a linked
 	# save ignores every user input) and only recomputes the server's figures, as a receipt or a

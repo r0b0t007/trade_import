@@ -1141,6 +1141,29 @@ class TestPriceUpdate(PriceTestCase):
 			api.update_prices(dossier.name, [{"item_code": ITEM_B, "rate": 79.25}])
 		self.assertEqual(frappe.db.count("Item Price", {"price_list": "_Test DI Vente"}), 0)
 
+	def test_a_user_restricted_to_another_list_cannot_update_a_price_on_the_dossiers_list(self):
+		dossier = self.priced_groupage()
+		price = self.item_price(self.item_code, dossier.liste_prix, 35)
+		user = make_user(
+			"_test_di_price_writer@example.com", "Purchase User", "Sales Master Manager", case=self
+		)
+		permission = frappe.get_doc(
+			{
+				"doctype": "User Permission",
+				"user": user,
+				"allow": "Price List",
+				"for_value": self.price_list("_Test DI Vente 2"),
+				"apply_to_all_doctypes": 0,
+				"applicable_for": "Item Price",
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "User Permission", permission.name, force=True)
+		self.addCleanup(frappe.clear_cache, user=user)
+		frappe.clear_cache(user=user)
+		with as_user(user), self.assertRaises(frappe.PermissionError):
+			api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+		self.assertEqual(frappe.db.get_value("Item Price", price.name, "price_list_rate"), 35)
+
 	def test_a_purchase_manager_cannot_update_prices(self):
 		dossier = self.priced_groupage()
 		with as_user(make_user("_test_di_purchase_manager@example.com", "Purchase Manager", case=self)):
@@ -1193,7 +1216,8 @@ class TestWhichItemPrice(PriceTestCase):
 			valid_from=add_days(nowdate(), -2),
 			valid_upto=add_days(nowdate(), 5),
 		)
-		self.assertEqual(flt(self.refreshed(dossier).prix[0].prix_actuel), 35)
+		# a sale gets the promotion today: the price ERPNext picks, the latest valid_from
+		self.assertEqual(flt(self.refreshed(dossier).prix[0].prix_actuel), 30)
 		api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
 		self.assertEqual(frappe.db.get_value("Item Price", base.name, "price_list_rate"), 39.34)
 		self.assertEqual(
@@ -1210,6 +1234,79 @@ class TestWhichItemPrice(PriceTestCase):
 		api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
 		self.assertEqual(self.prices_of(dossier.liste_prix, self.item_code), [39.34])
 		self.assertEqual(frappe.db.get_value("Item Price", price.name, "price_list_rate"), 39.34)
+
+
+class TestDatedPrices(PriceTestCase):
+	"""A dated price the update must neither end nor hide without saying so."""
+
+	def promotion(self, dossier, days_from=-2, days_to=5, rate=30):
+		return self.item_price(
+			self.item_code,
+			dossier.liste_prix,
+			rate,
+			valid_from=add_days(nowdate(), days_from),
+			valid_upto=add_days(nowdate(), days_to),
+		)
+
+	def update(self, dossier):
+		return api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.34}])
+
+	def test_a_promotion_in_force_without_a_base_price_is_not_ended(self):
+		dossier = self.priced_groupage()
+		promotion = self.promotion(dossier)
+		result = self.update(dossier)
+		(new,) = result["item_prices"]
+		self.assertEqual(
+			frappe.db.get_value("Item Price", new, ["price_list_rate", "valid_from"]),
+			(39.34, frappe.utils.getdate(add_days(nowdate(), 6))),
+		)
+		self.assertEqual(
+			frappe.db.get_value("Item Price", promotion.name, ["price_list_rate", "valid_upto"]),
+			(30, frappe.utils.getdate(add_days(nowdate(), 5))),
+		)
+		end = frappe.utils.formatdate(add_days(nowdate(), 5))
+		start = frappe.utils.formatdate(add_days(nowdate(), 6))
+		self.assertEqual(
+			result["warnings"][self.item_code],
+			f"Une promotion est en cours jusqu'au {end} : le nouveau prix s'applique à partir du {start}.",
+		)
+
+	def test_a_base_price_updated_under_a_promotion_in_force_warns(self):
+		dossier = self.priced_groupage()
+		self.item_price(self.item_code, dossier.liste_prix, 35, valid_from=add_days(nowdate(), -30))
+		self.promotion(dossier)
+		result = self.update(dossier)
+		end = frappe.utils.formatdate(add_days(nowdate(), 5))
+		self.assertEqual(result["warnings"][self.item_code], f"Un prix daté prime jusqu'au {end}.")
+
+	def test_a_base_price_updated_before_a_future_dated_price_warns(self):
+		dossier = self.priced_groupage()
+		self.item_price(self.item_code, dossier.liste_prix, 35, valid_from=add_days(nowdate(), -30))
+		self.item_price(self.item_code, dossier.liste_prix, 45, valid_from=add_days(nowdate(), 10))
+		result = self.update(dossier)
+		start = frappe.utils.formatdate(add_days(nowdate(), 10))
+		self.assertEqual(result["warnings"][self.item_code], f"Un prix daté le remplace à partir du {start}.")
+
+	def test_the_current_price_during_a_promotion_is_the_promotions(self):
+		dossier = self.priced_groupage()
+		self.item_price(self.item_code, dossier.liste_prix, 35, valid_from=add_days(nowdate(), -30))
+		self.promotion(dossier)
+		self.assertEqual(api.get_price_dialog(dossier.name)["current"][self.item_code], 30)
+		dossier.reload()
+		dossier.save()
+		self.assertEqual(flt(dossier.prix[0].prix_actuel), 30)
+
+	def test_a_unit_set_on_a_price_that_would_duplicate_a_dated_one_is_refused_in_french(self):
+		dossier = self.priced_groupage()
+		start = add_days(nowdate(), -30)
+		base = self.item_price(self.item_code, dossier.liste_prix, 35, valid_from=start)
+		frappe.db.set_value("Item Price", base.name, "uom", None)
+		self.item_price(
+			self.item_code, dossier.liste_prix, 30, valid_from=start, valid_upto=add_days(nowdate(), 5)
+		)
+		with self.assertRaisesRegex(frappe.ValidationError, "même date"):
+			self.update(dossier)
+		self.assertEqual(frappe.db.get_value("Item Price", base.name, "price_list_rate"), 35)
 
 
 class TestOtherUnits(PriceTestCase):
