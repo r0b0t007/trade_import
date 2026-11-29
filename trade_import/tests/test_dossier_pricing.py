@@ -191,6 +191,37 @@ class PricingTestCase(CostTestCase):
 		voucher.submit()
 		return voucher
 
+	def received_with_own_charge(self):
+		"""100 x 2.5 EUR at 10.8 (2700, 2 kg/unit) received with a valuation charge of 5 EUR (54) on the receipt."""
+		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg"})
+		order = self.order()
+		dossier = self.dossier()
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
+		account = frappe.get_cached_value(
+			"Company", self.company, "expenses_included_in_valuation"
+		) or frappe.db.get_value(
+			"Account",
+			{"company": self.company, "account_type": "Expenses Included In Valuation", "is_group": 0},
+			"name",
+		)
+		receipt.append(
+			"taxes",
+			{
+				"category": "Valuation",
+				"add_deduct_tax": "Add",
+				"charge_type": "Actual",
+				"account_head": account,
+				"description": "Manutention",
+				"tax_amount": 5,  # in the receipt currency: 5 EUR at 10.8 = 54
+				"cost_center": frappe.get_cached_value("Company", self.company, "cost_center"),
+			},
+		)
+		receipt.save()
+		receipt.submit()
+		dossier.reload()
+		return dossier
+
 	def set_single(self, doctype, field, value):
 		"""A setting changed for one test (no commit), with the cache cleared both ways."""
 		previous = frappe.db.get_single_value(doctype, field)
@@ -289,33 +320,7 @@ class TestLandedCost(PricingTestCase):
 		)
 
 	def test_the_receipts_own_valuation_charges_are_in_the_actual_cost(self):
-		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg"})
-		order = self.order()  # 100 x 2.5 EUR at 10.8 = 2700
-		dossier = self.dossier()
-		api.add_order_lines(dossier.name, [order.items[0].name])
-		receipt = frappe.get_doc("Purchase Receipt", api.create_receipts(dossier.name)[0])
-		account = frappe.get_cached_value(
-			"Company", self.company, "expenses_included_in_valuation"
-		) or frappe.db.get_value(
-			"Account",
-			{"company": self.company, "account_type": "Expenses Included In Valuation", "is_group": 0},
-			"name",
-		)
-		receipt.append(
-			"taxes",
-			{
-				"category": "Valuation",
-				"add_deduct_tax": "Add",
-				"charge_type": "Actual",
-				"account_head": account,
-				"description": "Manutention",
-				"tax_amount": 5,  # in the receipt currency: 5 EUR at 10.8 = 54
-				"cost_center": frappe.get_cached_value("Company", self.company, "cost_center"),
-			},
-		)
-		receipt.save()
-		receipt.submit()
-		dossier.reload()
+		dossier = self.received_with_own_charge()
 		self.cost_invoice(dossier, ("Fret international", 400))
 		self.post_voucher(dossier)
 		# (2700 + 54 + 400) / 100
@@ -381,13 +386,14 @@ class TestActualOnlyWhenComplete(PricingTestCase):
 		frappe.get_doc("Purchase Receipt", third).submit()
 		dossier.reload()
 		a = self.line(dossier, self.item_code)
-		# freight 140 by weight 150 / 40 -> 110.53; duties 331 by value 4120 / 540 -> 292.64
-		self.assertEqual((flt(a.part_frais_estimee), flt(a.cout_revient_estime)), (403.17, 30.154467))
-		# A: (4120 + 403.17) / 150, the estimate; B has every row posted and nothing left to post
+		# nothing left to post: the estimate is what is in stock, lots 1 and 2 with the voucher's
+		# 225 + 152 and lot 3 at 1350 (it missed the voucher, hence the hint to finalise again)
+		self.assertEqual((flt(a.part_frais_estimee), flt(a.cout_revient_estime)), (377, 29.98))
+		# A: (4120 + 377) / 150, the estimate; B has every row posted and nothing left to post
 		self.assertEqual(
 			self.costing(dossier),
 			[
-				(self.item_code, 150, 4120, 403.17, 30.154467, "Estimé"),
+				(self.item_code, 150, 4120, 377, 29.98, "Estimé"),
 				(ITEM_B, 10, 540, 94, 63.40, "Réel"),
 			],
 		)
@@ -456,12 +462,13 @@ class TestActualRule(PricingTestCase):
 		self.cost_invoice(dossier, ("Droits de douane", 54))
 		second = self.post_voucher(dossier)
 		self.assertEqual(len(second.items), 4)  # the third lot is in the second voucher only
-		# A, estimated: freight 140 by weight 150 / 40 -> 110.53, duties 385 by value 4120 / 540 -> 340.39
-		# B, posted: 94 + 6.26 (54 by value over 1650 / 1120 / 1350 / 540)
+		# 54 by value over 1650 / 1120 / 1350 / 540 -> 19.12 / 12.98 / 15.64 / 6.26
+		# A, estimated on what is in stock: 377 + 47.74 (lot 3 missed the first voucher's costs)
+		# B, posted: 94 + 6.26
 		self.assertEqual(
 			self.costing(dossier),
 			[
-				(self.item_code, 150, 4120, 450.92, 30.4728, "Estimé"),
+				(self.item_code, 150, 4120, 424.74, 30.298267, "Estimé"),
 				(ITEM_B, 10, 540, 100.26, 64.026, "Réel"),
 			],
 		)
@@ -600,10 +607,12 @@ class TestOtherVouchers(PricingTestCase):
 			sorted(row.purchase_receipt_item for row in dossier.receptions),
 		)
 		dossier.reload()
-		# no voucher of the Dossier lists any row yet: the estimate of test_invoiced_amounts...
+		# no voucher of the Dossier lists any row yet: still estimated, on what is in stock. The 100 by
+		# amount 1650 / 1120 / 540 -> 49.85 / 33.84 / 16.31 is in it, plus the 471 not posted yet:
+		# A (2770 + 83.69 + 377) / 100, B (540 + 16.31 + 94) / 10
 		self.assertEqual(
 			[(row.source_cout, flt(row.cout_unitaire)) for row in dossier.prix],
-			[("Estimé", 31.47), ("Estimé", 63.40)],
+			[("Estimé", 32.3069), ("Estimé", 65.031)],
 		)
 
 	def test_a_voucher_on_a_receipt_of_no_dossier_saves_no_dossier(self):
@@ -1463,3 +1472,99 @@ class TestPricingDetails(PriceTestCase):
 		frappe.db.set_value("Price List", settings.liste_prix_vente_defaut, "enabled", 0)
 		with self.assertRaisesRegex(frappe.ValidationError, "désactivée"):
 			settings.validate()
+
+
+class TestEstimateFromStock(PriceTestCase):
+	"""The estimate starts from what ERPNext holds in stock for each received row, plus what is not posted yet."""
+
+	def test_a_late_cost_after_reopening_is_estimated_on_the_posted_value(self):
+		self.set_single("Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate", 1)
+		dossier = self.receive_groupage(self.groupage())
+		self.invoice_and_voucher(dossier)
+		self.goods_invoice(receipt=self.lot(dossier, 60))  # lot 1 at 11.5: 75 more
+		api.close_dossier(dossier.name)
+		api.reopen_dossier(dossier.name, "Redressement des droits de douane")
+		self.cost_invoice(dossier, ("Droits de douane", 54))
+		dossier.reload()
+		# in stock: A 1950 + 1272 = 3222, B 634; the 54 not posted yet by value 1650 / 1120 / 540
+		# -> 26.92 / 18.27 / 8.81. A: (3222 + 45.19) / 100, B: (634 + 8.81) / 10
+		figures = [(self.item_code, 100, 2845, 422.19, 32.6719), (ITEM_B, 10, 540, 102.81, 64.281)]
+		self.assertEqual(self.costing(dossier), [(*row, "Estimé") for row in figures])
+		self.post_voucher(dossier)  # the same 54 split the same way: the same figures, now posted
+		self.assertEqual(self.costing(dossier), [(*row, "Réel") for row in figures])
+		a, b = self.line(dossier, self.item_code), self.line(dossier, ITEM_B)
+		self.assertEqual((flt(a.part_frais_reelle), flt(a.cout_revient_reel)), (422.19, 32.6719))
+		self.assertEqual((flt(b.part_frais_reelle), flt(b.cout_revient_reel)), (102.81, 64.281))
+
+	def test_the_line_actual_figures_stay_empty_while_a_cost_is_pending(self):
+		dossier = self.receive_groupage(self.groupage())
+		self.invoice_and_voucher(dossier)
+		self.cost_invoice(dossier, ("Droits de douane", 54))
+		dossier.reload()
+		for code in (self.item_code, ITEM_B):
+			line = self.line(dossier, code)
+			self.assertEqual((flt(line.part_frais_reelle), flt(line.cout_revient_reel)), (0, 0))
+		# the line estimate: A (3147 + 45.19) / 100
+		a = self.line(dossier, self.item_code)
+		self.assertEqual((flt(a.part_frais_estimee), flt(a.cout_revient_estime)), (422.19, 31.9219))
+
+	def test_a_receipts_own_charge_is_in_the_estimate_before_any_voucher(self):
+		dossier = self.received_with_own_charge()
+		# in stock: 2700 + 54 = 2754
+		self.assertEqual(self.costing(dossier), [(self.item_code, 100, 2700, 54, 27.54, "Estimé")])
+		self.cost_invoice(dossier, ("Fret international", 400))
+		dossier.reload()
+		# (2754 + 400) / 100: the voucher gives the same figure
+		self.assertEqual(self.costing(dossier), [(self.item_code, 100, 2700, 454, 31.54, "Estimé")])
+		self.assertEqual(
+			(flt(dossier.articles[0].part_frais_estimee), flt(dossier.articles[0].cout_revient_estime)),
+			(454, 31.54),
+		)
+		self.post_voucher(dossier)
+		self.assertEqual(self.costing(dossier), [(self.item_code, 100, 2700, 454, 31.54, "Réel")])
+
+	def test_a_manual_voucher_stays_in_the_estimate_of_a_late_cost(self):
+		dossier = self.receive_groupage(self.groupage())
+		self.invoice_and_voucher(dossier)
+		self.manual_voucher(self.lot(dossier, 60), 100)  # outside the Dossier, on lot 1 only
+		self.cost_invoice(dossier, ("Droits de douane", 54))
+		dossier.reload()
+		# in stock: A 1975 + 1272 = 3247, B 634; plus the 54 by value -> A 45.19, B 8.81
+		figures = [(self.item_code, 100, 2770, 522.19, 32.9219), (ITEM_B, 10, 540, 102.81, 64.281)]
+		self.assertEqual(self.costing(dossier), [(*row, "Estimé") for row in figures])
+		self.post_voucher(dossier)
+		self.assertEqual(self.costing(dossier), [(*row, "Réel") for row in figures])
+
+	def test_a_price_update_between_two_vouchers_keeps_the_written_price(self):
+		dossier = self.priced_groupage()  # A Réel 31.47, suggested 39.34
+		dossier.append("frais", {"type_frais": "Assurance", "methode": "Valeur", "montant_estime": 50})
+		dossier.save()
+		# 50 expected, by value 1650 / 1120 / 540 -> 24.92 / 16.92 / 8.16. A: (3147 + 41.84) / 100
+		self.assertEqual(self.costing(dossier)[0], (self.item_code, 100, 2770, 418.84, 31.8884, "Estimé"))
+		self.assertEqual(flt(dossier.prix[0].prix_suggere), 39.86)  # 31.8884 x 1.25 = 39.8605
+		api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 39.86}])
+		self.assertEqual(self.prices_of(dossier.liste_prix, self.item_code), [39.86])
+		# the insurance comes in at 33.10, by value -> 16.50 / 11.20 / 5.40. A: (3147 + 27.70) / 100
+		self.cost_invoice(dossier, ("Assurance", 33.1))
+		self.post_voucher(dossier)
+		self.assertEqual(self.costing(dossier)[0], (self.item_code, 100, 2770, 404.7, 31.747, "Réel"))
+		row = dossier.prix[0]
+		self.assertEqual((flt(row.prix_suggere), flt(row.prix_actuel)), (39.68, 39.86))  # 39.68375
+		self.assertEqual(self.prices_of(dossier.liste_prix, self.item_code), [39.86])
+
+	def test_a_credit_note_after_a_price_update_lowers_the_costing_not_the_price(self):
+		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg"})
+		dossier = self.received_dossier()  # 100 x 2.5 EUR at 10.8 = 2700
+		dossier.liste_prix, dossier.taux_marge = self.price_list(), 25
+		dossier.save()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		self.post_voucher(dossier)
+		self.assertEqual(self.costing(dossier), [(self.item_code, 100, 2700, 400, 31.0, "Réel")])
+		self.assertEqual(flt(dossier.prix[0].prix_suggere), 38.75)
+		api.update_prices(dossier.name, [{"item_code": self.item_code, "rate": 38.75}])
+		self.credit_note(invoice, 0.25)  # 100 back, not posted yet: (3100 - 100) / 100
+		dossier.reload()
+		self.assertEqual(self.costing(dossier), [(self.item_code, 100, 2700, 300, 30.0, "Estimé")])
+		row = dossier.prix[0]
+		self.assertEqual((flt(row.prix_suggere), flt(row.prix_actuel)), (37.5, 38.75))
+		self.assertEqual(self.prices_of(dossier.liste_prix, self.item_code), [38.75])

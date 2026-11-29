@@ -858,7 +858,7 @@ def _refresh_after_voucher(doc) -> None:
 
 	The charges of a voucher made outside the Dossier are in the rows' valuation (the actual cost),
 	but such a voucher is not one of the Dossier's: a row is covered only by the Dossier's own
-	vouchers (`pricing._posted_rows`).
+	vouchers (`pricing._received_rows`).
 	"""
 	for dossier in _dossiers_of_voucher(doc):
 		refresh_costs(dossier)
