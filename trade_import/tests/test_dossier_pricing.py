@@ -386,14 +386,16 @@ class TestActualOnlyWhenComplete(PricingTestCase):
 		frappe.get_doc("Purchase Receipt", third).submit()
 		dossier.reload()
 		a = self.line(dossier, self.item_code)
-		# nothing left to post: the estimate is what is in stock, lots 1 and 2 with the voucher's
-		# 225 + 152 and lot 3 at 1350 (it missed the voucher, hence the hint to finalise again)
-		self.assertEqual((flt(a.part_frais_estimee), flt(a.cout_revient_estime)), (377, 29.98))
-		# A: (4120 + 377) / 150, the estimate; B has every row posted and nothing left to post
+		# the larger of two bases. In stock: lots 1 and 2 with the voucher's 225 + 152, lot 3 at 1350
+		# (it missed the voucher, hence the hint), 4497. Full: 4120 + freight 140 by weight 60 / 40 /
+		# 50 kg (44.21 / 29.48 / 36.84) + duties 331 by value 1650 / 1120 / 1350 (117.20 / 79.55 /
+		# 95.89), 4523.17: the full basis wins, what cancelling and finalising again gives
+		self.assertEqual((flt(a.part_frais_estimee), flt(a.cout_revient_estime)), (403.17, 30.154467))
+		# A: 4523.17 / 150, the estimate; B has every row posted and nothing left to post
 		self.assertEqual(
 			self.costing(dossier),
 			[
-				(self.item_code, 150, 4120, 377, 29.98, "Estimé"),
+				(self.item_code, 150, 4120, 403.17, 30.154467, "Estimé"),
 				(ITEM_B, 10, 540, 94, 63.40, "Réel"),
 			],
 		)
@@ -463,12 +465,13 @@ class TestActualRule(PricingTestCase):
 		second = self.post_voucher(dossier)
 		self.assertEqual(len(second.items), 4)  # the third lot is in the second voucher only
 		# 54 by value over 1650 / 1120 / 1350 / 540 -> 19.12 / 12.98 / 15.64 / 6.26
-		# A, estimated on what is in stock: 377 + 47.74 (lot 3 missed the first voucher's costs)
+		# A in stock: 4497 + 47.74 = 4544.74 (lot 3 missed the first voucher's costs). Full: 4120 +
+		# freight 110.53 + duties 385 by value 136.32 / 92.53 / 111.54, 4570.92: the full basis wins
 		# B, posted: 94 + 6.26
 		self.assertEqual(
 			self.costing(dossier),
 			[
-				(self.item_code, 150, 4120, 424.74, 30.298267, "Estimé"),
+				(self.item_code, 150, 4120, 450.92, 30.4728, "Estimé"),
 				(ITEM_B, 10, 540, 100.26, 64.026, "Réel"),
 			],
 		)
@@ -1574,6 +1577,63 @@ class TestEstimateFromStock(PriceTestCase):
 		row = dossier.prix[0]
 		self.assertEqual((flt(row.prix_suggere), flt(row.prix_actuel)), (37.5, 38.75))
 		self.assertEqual(self.prices_of(dossier.liste_prix, self.item_code), [38.75])
+
+
+class TestTheLargerBasis(PricingTestCase):
+	"""An item's estimate is the larger of what is in stock plus what is not posted, and the full split."""
+
+	def late_lot(self, dossier):
+		"""A's Dossier line takes the rest of its order: a third lot of 50 at 10.8 (1350, 50 kg), after the voucher."""
+		self.line(dossier, self.item_code).qty = 150
+		dossier.save()
+		(third,) = api.create_receipts(dossier.name)
+		frappe.get_doc("Purchase Receipt", third).submit()
+		dossier.reload()
+		return dossier
+
+	def in_stock(self, dossier, item_code):
+		rows = frappe.get_all(
+			"Purchase Receipt Item",
+			filters={
+				"name": ("in", [row.purchase_receipt_item for row in dossier.receptions]),
+				"item_code": item_code,
+			},
+			fields=["valuation_rate", "stock_qty"],
+		)
+		return flt(sum(flt(row.valuation_rate) * flt(row.stock_qty) for row in rows), 2)
+
+	def test_the_full_basis_wins_for_a_lot_received_after_the_voucher(self):
+		dossier = self.receive_groupage(self.groupage(ordered_a=150))
+		voucher = self.invoice_and_voucher(dossier)
+		dossier = self.late_lot(dossier)
+		# in stock 1875 + 1272 + 1350 = 4497 (29.98); the full split gives 4120 + 403.17
+		self.assertEqual(self.in_stock(dossier, self.item_code), 4497)
+		self.assertEqual(self.costing(dossier)[0], (self.item_code, 150, 4120, 403.17, 30.154467, "Estimé"))
+		# cancelling and finalising again spreads every cost over the four rows: the same figure, now
+		# "Réel"; B: 540 + freight 29.47 + duties 38.36
+		voucher.cancel()
+		dossier.reload()
+		self.post_voucher(dossier)
+		self.assertEqual(
+			self.costing(dossier),
+			[
+				(self.item_code, 150, 4120, 403.17, 30.154467, "Réel"),
+				(ITEM_B, 10, 540, 67.83, 60.783, "Réel"),
+			],
+		)
+
+	def test_the_posted_basis_wins_when_a_manual_voucher_outweighs_the_late_lots_share(self):
+		dossier = self.receive_groupage(self.groupage(ordered_a=150))
+		self.invoice_and_voucher(dossier)
+		self.manual_voucher(self.lot(dossier, 60), 100)  # lot 1: 165 + 60 + 100
+		dossier.reload()  # the voucher refreshed the Dossier
+		dossier = self.late_lot(dossier)
+		# in stock 1975 + 1272 + 1350 = 4597 (frais 225 + 100 + 152); the full split, which knows
+		# nothing of the manual voucher, gives 4120 + 403.17 = 4523.17: the posted basis wins
+		self.assertEqual(self.in_stock(dossier, self.item_code), 4597)
+		a = self.line(dossier, self.item_code)
+		self.assertEqual((flt(a.part_frais_estimee), flt(a.cout_revient_estime)), (477, 30.646667))
+		self.assertEqual(self.costing(dossier)[0], (self.item_code, 150, 4120, 477, 30.646667, "Estimé"))
 
 
 class TestPriceDialogFromStoredFigures(PriceTestCase):
