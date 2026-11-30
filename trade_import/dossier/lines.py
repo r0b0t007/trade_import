@@ -18,12 +18,19 @@ from trade_import.dossier.rules import (
 # ---------------------------------------------------------------------------------------------
 
 
+# Figures an item line copies from its purchase order (and the receipts); a user save never sets them.
+ORDER_FIELDS = ("item_code", "uom", "currency", "rate", "exchange_rate", "conversion_factor")
+
+
 def keep_server_state(doc) -> None:
 	"""On a user save, what the receipts and vouchers give comes from the saved Dossier, not the client.
 
 	A closed Dossier takes no user save. The reception rows (rows, order, values), the received
-	quantity and last receipt of each item line, and `couts_finalises` are the saved ones; the
-	status is then recomputed from them, so a user save never reaches "Clôturé" (only
+	quantity and last receipt of each item line, and `couts_finalises` are the saved ones; a
+	saved item line also keeps the figures it copied from its order (`ORDER_FIELDS`), so a REST
+	save cannot shift the line values or the cost ratio; a new item line takes those figures, its
+	supplier, item name and order from its order line (`_order_figures`), whatever the save sent.
+	The status is then recomputed from them, so a user save never reaches "Clôturé" (only
 	`close_dossier` closes) and never leaves it. A received item line cannot be removed: its
 	reception rows would stay. Receipts, invoices, vouchers, cash entries and `close_dossier` save
 	with `from_linked_document` and do not come here.
@@ -45,13 +52,56 @@ def keep_server_state(doc) -> None:
 				),
 				title=_("Ligne reçue"),
 			)
+	orders = _order_figures(
+		[row.purchase_order_item for row in doc.articles if row.purchase_order_item not in saved_lines]
+	)
 	for row in doc.articles:
 		saved = saved_lines.get(row.purchase_order_item)
 		row.received_qty = flt(saved.received_qty) if saved else 0
 		row.purchase_receipt = saved.purchase_receipt if saved else None
+		if saved:
+			for field in ORDER_FIELDS:
+				row.set(field, saved.get(field))
+		elif row.purchase_order_item in orders:
+			row.update(orders[row.purchase_order_item])
 	doc.set("receptions", [row.as_dict() for row in saved_receptions])
 	doc.couts_finalises = before.couts_finalises if before else 0
 	doc.status = before.status if before else None
+
+
+def _order_figures(po_items: list) -> dict[str, dict]:
+	"""Purchase order item -> what a new item line copies from it and its order, as `api.add_order_lines` does.
+
+	`ORDER_FIELDS` plus the supplier, item name and order. A line that does not exist is left out:
+	`check_lines` refuses it.
+	"""
+	po_items = [name for name in po_items if name]
+	if not po_items:
+		return {}
+	order = frappe.qb.DocType("Purchase Order")
+	line = frappe.qb.DocType("Purchase Order Item")
+	return {
+		entry.pop("name"): entry
+		for entry in (
+			frappe.qb.from_(line)
+			.join(order)
+			.on(line.parent == order.name)
+			.select(
+				line.name,
+				line.parent.as_("purchase_order"),
+				order.supplier,
+				line.item_code,
+				line.item_name,
+				line.uom,
+				order.currency,
+				line.net_rate.as_("rate"),
+				order.conversion_rate.as_("exchange_rate"),
+				line.conversion_factor,
+			)
+			.where(line.name.isin(po_items))
+			.run(as_dict=True)
+		)
+	}
 
 
 def prepare_lines(doc) -> None:

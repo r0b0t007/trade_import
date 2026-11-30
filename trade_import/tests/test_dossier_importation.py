@@ -206,13 +206,25 @@ class TestDossierValidation(DossierTestCase):
 		self.assertEqual(flt(dossier.articles[0].poids_kg), 300)
 		self.assertEqual(dossier.articles[0].source_colisage, rules.FROM_ITEM)
 
+	def unsaved_line(self, **row_fields):
+		"""A Dossier with one line of 100 x 2.5, not saved: a save takes the figures from the order."""
+		dossier = frappe.get_doc({"doctype": "Dossier Importation", "company": self.company})
+		dossier.append(
+			"articles",
+			{"item_code": self.item_code, "qty": 100, "rate": 2.5, "conversion_factor": 1, **row_fields},
+		)
+		return dossier
+
 	def test_a_missing_exchange_rate_is_refused(self):
+		dossier = self.unsaved_line(currency="EUR", exchange_rate=0)
 		with self.assertRaisesRegex(frappe.ValidationError, "taux de change"):
-			self.dossier(exchange_rate=0)
+			lines.prepare_lines(dossier)
 
 	def test_company_currency_line_ignores_the_stored_rate(self):
 		currency = frappe.get_cached_value("Company", self.company, "default_currency")
-		row = self.dossier(currency=currency, exchange_rate=7).articles[0]
+		dossier = self.unsaved_line(currency=currency, exchange_rate=7)
+		lines.prepare_lines(dossier)
+		row = dossier.articles[0]
 		self.assertEqual(flt(row.exchange_rate), 1)
 		self.assertEqual(flt(row.valeur_mad), flt(row.amount))
 
@@ -511,12 +523,52 @@ class TestOrderLineGuards(DossierTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "n'appartient pas"):
 			dossier.save()
 
-	def test_a_row_naming_the_wrong_order_is_refused(self):
+	def test_a_row_naming_the_wrong_order_takes_its_own_order(self):
 		order, other_order = self.order(), self.order()
 		dossier = self.dossier()
 		dossier.append("articles", self.row_for(order, purchase_order=other_order.name))
-		with self.assertRaisesRegex(frappe.ValidationError, "appartient à la commande"):
-			dossier.save()
+		dossier.save()
+		self.assertEqual(dossier.articles[0].purchase_order, order.name)
+
+	def test_a_new_row_forged_in_a_save_takes_the_order_figures(self):
+		order = self.order()  # 100 x 2.5 EUR at 10.8
+		line = order.items[0]
+		# a real item and unit, so the save gets past the link checks
+		frappe.get_doc({"doctype": "UOM", "uom_name": "_Test DI Forged UOM"}).insert(ignore_permissions=True)
+		frappe.get_doc(
+			{
+				"doctype": "Item",
+				"item_code": "_Test DI Forged Item",
+				"item_group": frappe.db.get_value("Item", self.item_code, "item_group"),
+				"stock_uom": "_Test DI Forged UOM",
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.clear_document_cache, "Item", "_Test DI Forged Item")
+		dossier = self.dossier()
+		dossier.append(
+			"articles",
+			self.row_for(
+				order,
+				supplier=self.supplier_b,
+				item_code="_Test DI Forged Item",
+				item_name="Forgé",
+				uom="_Test DI Forged UOM",
+				currency="USD",
+				rate=0.5,
+				exchange_rate=1,
+				conversion_factor=4,
+			),
+		)
+		dossier.save()
+		row = dossier.articles[0]
+		self.assertEqual(
+			(row.supplier, row.item_code, row.item_name, row.uom, row.currency, row.purchase_order),
+			(order.supplier, line.item_code, line.item_name, line.uom, "EUR", order.name),
+		)
+		self.assertEqual(
+			(flt(row.rate), flt(row.exchange_rate), flt(row.conversion_factor), flt(row.valeur_mad)),
+			(2.5, 10.8, 1, 2700),
+		)
 
 	def test_a_row_of_a_draft_order_is_refused(self):
 		order = frappe.get_doc(

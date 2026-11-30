@@ -1,9 +1,36 @@
 const MANUAL_METHODS = ["Pourcentage", "Montant manuel"];
+const IMPORT_MANAGER_ROLES = ["Responsable Import", "System Manager"];
+const SOURCE_ESTIMATE = "Estimé";
 
 frappe.ui.form.on("Dossier Importation", {
+	setup(frm) {
+		frm.set_query("liste_prix", () => ({ filters: { selling: 1, enabled: 1 } }));
+	},
+	onload(frm) {
+		// A new Dossier shows the settings' markup. Only an unset rate takes it: a typed 0 % stays 0 %
+		// (the server's before_insert applies the same rule).
+		if (!frm.is_new() || frm.doc.taux_marge != null) return;
+		frappe.call("trade_import.dossier.api.get_markup_default").then(({ message }) => {
+			if (frm.is_new() && frm.doc.taux_marge == null) frm.set_value("taux_marge", message);
+		});
+	},
 	refresh(frm) {
-		if (frm.is_new() || !frm.perm[0].write || frm.doc.status === "Clôturé") return;
+		if (frm.is_new()) return;
 		const group = __("Actions");
+		// Before the closed branch: a closed Dossier can still update its prices.
+		add_price_button(frm, group);
+		if (frm.doc.status === "Clôturé") {
+			// The server refuses any user save of a closed Dossier: show it read-only.
+			// set_read_only() drops write from frm.perm only; the next refresh fetches the real rights.
+			frm.set_read_only();
+			frm.set_intro(__("Ce dossier est clôturé : il n'est plus modifiable."), "blue");
+			frm.disable_save();
+			if (frappe.user.has_role(IMPORT_MANAGER_ROLES)) {
+				frm.add_custom_button(__("Rouvrir le dossier"), () => reopen_dossier(frm), group);
+			}
+			return;
+		}
+		if (!frm.perm[0].write) return;
 		// A late cash cost on a finalised Dossier reopens it, like a late invoice.
 		if (frm.doc.status !== "Coûts finalisés") {
 			frm.add_custom_button(
@@ -33,7 +60,7 @@ frappe.ui.form.on("Dossier Importation", {
 			articles.every((row) => flt(row.received_qty, 6) >= flt(row.qty, 6));
 		const has_unposted = lines.some((row) => to_post(row) !== 0);
 		// A late invoice or cash cost reopens the Dossier on the server; the button does not wait for that.
-		if (received && has_unposted) {
+		if (received && has_unposted && can_finalise()) {
 			frm.add_custom_button(__("Finaliser les coûts"), () => finalise_costs(frm), group);
 		}
 		const needs_split = lines.some((row) => MANUAL_METHODS.includes(row.methode));
@@ -256,7 +283,18 @@ function finalise_costs(frm) {
 			args: { dossier: frm.doc.name },
 			freeze: true,
 			callback: ({ message }) => {
-				frappe.set_route("Form", "Landed Cost Voucher", message);
+				if (frappe.model.can_read("Landed Cost Voucher")) {
+					frappe.set_route("Form", "Landed Cost Voucher", message);
+					return;
+				}
+				// An import manager prepares the voucher; a stock manager checks and submits it.
+				frappe.msgprint(
+					__(
+						"Bon de coût d'achat {0} créé en brouillon : un responsable du stock le vérifie et le valide.",
+						[frappe.utils.escape_html(message)]
+					)
+				);
+				frm.reload_doc();
 			},
 		});
 	});
@@ -264,15 +302,41 @@ function finalise_costs(frm) {
 
 function close_dossier(frm) {
 	save_first(frm, () => {
-		frappe.confirm(__("Clôturer ce dossier ? Cette étape ne se défait pas."), () => {
+		frappe.confirm(
+			__("Clôturer ce dossier ? Seul un responsable des importations pourra le rouvrir."),
+			() => {
+				frappe.call({
+					method: "trade_import.dossier.api.close_dossier",
+					args: { dossier: frm.doc.name },
+					freeze: true,
+					callback: () => frm.reload_doc(),
+				});
+			}
+		);
+	});
+}
+
+function reopen_dossier(frm) {
+	frappe.prompt(
+		[
+			{
+				fieldname: "reason",
+				fieldtype: "Small Text",
+				label: __("Motif de la réouverture"),
+				reqd: 1,
+			},
+		],
+		({ reason }) => {
 			frappe.call({
-				method: "trade_import.dossier.api.close_dossier",
-				args: { dossier: frm.doc.name },
+				method: "trade_import.dossier.api.reopen_dossier",
+				args: { dossier: frm.doc.name, reason },
 				freeze: true,
 				callback: () => frm.reload_doc(),
 			});
-		});
-	});
+		},
+		__("Rouvrir le dossier"),
+		__("Rouvrir")
+	);
 }
 
 function show_split_dialog(frm) {
@@ -445,4 +509,232 @@ function open_split_dialog(frm, rows) {
 	});
 	dialog.show();
 	dialog.fields_dict.frais.df.onchange();
+}
+
+// Same rule as the server's access.require_finalise (write on the Dossier is checked above).
+function can_finalise() {
+	return (
+		frappe.user.has_role(IMPORT_MANAGER_ROLES) ||
+		frappe.model.can_create("Landed Cost Voucher")
+	);
+}
+
+// Same rule as the server's access.require_price_update.
+function can_update_prices() {
+	return (
+		frappe.user.has_role(IMPORT_MANAGER_ROLES) ||
+		(frappe.model.can_create("Item Price") && frappe.model.can_write("Item Price"))
+	);
+}
+
+function add_price_button(frm, group) {
+	const suggested = (frm.doc.prix || []).some((row) => flt(row.cout_unitaire) > 0);
+	if (!frm.doc.liste_prix || !suggested || !can_update_prices()) return;
+	frm.add_custom_button(
+		__("Mettre à jour la liste de prix"),
+		() => show_price_dialog(frm),
+		group
+	);
+}
+
+function show_price_dialog(frm) {
+	save_first(frm, () =>
+		// The current prices and the warnings are read when the dialog opens, not from the last save.
+		frappe
+			.call({
+				method: "trade_import.dossier.api.get_price_dialog",
+				args: { dossier: frm.doc.name },
+			})
+			.then(({ message }) => open_price_dialog(frm, message || {}))
+	);
+}
+
+function warnings_html(warnings) {
+	const items = Object.entries(warnings || {});
+	if (!items.length) return "";
+	const lines = items
+		.map(
+			([item_code, text]) =>
+				`<li>${frappe.utils.escape_html(item_code)} : ${frappe.utils.escape_html(
+					text
+				)}</li>`
+		)
+		.join("");
+	return `<div class="alert alert-warning"><ul class="mb-0">${lines}</ul></div>`;
+}
+
+function tax_warning_html(text) {
+	if (!text) return "";
+	return `<div class="alert alert-warning">${frappe.utils.escape_html(text)}</div>`;
+}
+
+function open_price_dialog(frm, info) {
+	const currency = frappe.get_doc(":Company", frm.doc.company)?.default_currency;
+	const current = info.current || {};
+	// The stored costing, not the form loaded here: another session may have moved it since.
+	const rows = (info.rows || [])
+		// A row whose suggestion rounds to 0 stays visible, with a note: the user types the price.
+		.filter((row) => flt(row.cout_unitaire) > 0)
+		.map((row, index) => {
+			const estimated = row.source_cout === SOURCE_ESTIMATE;
+			const rounded_to_zero = flt(row.prix_suggere) <= 0;
+			const suggestion = format_currency(row.prix_suggere, currency);
+			const notes = [];
+			if (estimated) notes.push(__("(estimé)"));
+			if (rounded_to_zero) notes.push(__("(arrondi à 0 : saisissez le prix)"));
+			return {
+				name: `prix-${index + 1}`,
+				idx: index + 1,
+				// An estimated cost is not final: the user ticks it knowingly.
+				__checked: estimated || rounded_to_zero ? 0 : 1,
+				item_code: row.item_code,
+				stock_uom: row.stock_uom,
+				source_cout: row.source_cout,
+				cout_unitaire: row.cout_unitaire,
+				prix_actuel: current[row.item_code] ?? 0,
+				suggestion: [suggestion, ...notes].join(" "),
+				prix: row.prix_suggere,
+				// A grid Currency column reads its currency from a field of the row, not from a code.
+				currency,
+			};
+		});
+	const dialog = new frappe.ui.Dialog({
+		title: __("Mettre à jour la liste de prix"),
+		size: "extra-large",
+		fields: [
+			{
+				fieldname: "liste_prix",
+				fieldtype: "Link",
+				options: "Price List",
+				label: __("Liste de prix"),
+				default: frm.doc.liste_prix,
+				read_only: 1,
+			},
+			{
+				fieldname: "aide",
+				fieldtype: "HTML",
+				options: `<p class="text-muted">${__(
+					"Les prix sont HT, par unité de stock de l'article. Cochez les articles à mettre à jour et corrigez le prix si besoin. Rien n'est écrit pour les lignes non cochées. Un coût estimé n'est pas définitif : ses lignes ne sont pas cochées d'office."
+				)}</p>${tax_warning_html(info.tax_warning)}${warnings_html(info.warnings)}`,
+			},
+			{
+				fieldname: "rows",
+				fieldtype: "Table",
+				label: __("Prix suggérés HT"),
+				cannot_add_rows: true,
+				cannot_delete_rows: true,
+				in_place_edit: true,
+				data: rows,
+				fields: [
+					{ fieldname: "currency", fieldtype: "Link", options: "Currency", hidden: 1 },
+					{
+						fieldname: "item_code",
+						fieldtype: "Link",
+						options: "Item",
+						label: __("Article"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 2,
+					},
+					{
+						fieldname: "stock_uom",
+						fieldtype: "Link",
+						options: "UOM",
+						label: __("Unité de stock"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 1,
+					},
+					{
+						fieldname: "source_cout",
+						fieldtype: "Data",
+						label: __("Source"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 1,
+					},
+					{
+						fieldname: "cout_unitaire",
+						fieldtype: "Currency",
+						options: "currency",
+						precision: 6,
+						label: __("Coût de revient"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 1,
+					},
+					{
+						fieldname: "prix_actuel",
+						fieldtype: "Currency",
+						options: "currency",
+						label: __("Prix actuel HT"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 1,
+					},
+					{
+						fieldname: "suggestion",
+						fieldtype: "Data",
+						label: __("Prix suggéré HT"),
+						in_list_view: 1,
+						read_only: 1,
+						columns: 2,
+					},
+					{
+						fieldname: "prix",
+						fieldtype: "Currency",
+						options: "currency",
+						label: __("Nouveau prix HT"),
+						in_list_view: 1,
+						columns: 2,
+					},
+				],
+			},
+		],
+		primary_action_label: __("Mettre à jour"),
+		primary_action() {
+			const chosen = dialog.fields_dict.rows.grid.get_selected_children();
+			if (!chosen.length) {
+				frappe.msgprint(__("Cochez au moins un article."));
+				return;
+			}
+			frappe.call({
+				method: "trade_import.dossier.api.update_prices",
+				args: {
+					dossier: frm.doc.name,
+					// The server refuses the update if the Dossier changed since the dialog opened.
+					modified: info.modified,
+					prices: chosen.map((row) => ({
+						item_code: row.item_code,
+						rate: row.prix,
+					})),
+				},
+				freeze: true,
+				callback: ({ message }) => {
+					const result = message || {};
+					dialog.hide();
+					frappe.show_alert({
+						message: __("{0} prix mis à jour sur {1}", [
+							(result.item_prices || []).length,
+							frappe.utils.escape_html(frm.doc.liste_prix),
+						]),
+						indicator: "green",
+					});
+					const warnings = warnings_html(result.warnings);
+					if (warnings) {
+						frappe.msgprint({
+							title: __("Prix à vérifier"),
+							message: warnings,
+							indicator: "orange",
+						});
+					}
+					frm.reload_doc();
+				},
+			});
+		},
+	});
+	dialog.show();
+	// Show the default ticks (__checked) on the rendered rows.
+	const grid = dialog.fields_dict.rows.grid;
+	(grid.grid_rows || []).forEach((row) => row.refresh_check());
 }

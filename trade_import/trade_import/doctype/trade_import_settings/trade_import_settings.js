@@ -1,4 +1,7 @@
 frappe.ui.form.on("Trade Import Settings", {
+	setup(frm) {
+		frm.set_query("liste_prix_vente_defaut", () => ({ filters: { selling: 1, enabled: 1 } }));
+	},
 	refresh(frm) {
 		if (!frm.doc.enable_stock_comptable) {
 			return;

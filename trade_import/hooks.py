@@ -58,6 +58,7 @@ fixtures = [
 			]
 		],
 	},
+	{"dt": "Role", "filters": [["name", "in", ["Responsable Import"]]]},
 ]
 
 # Each item in the list will be shown as an app in the apps page
@@ -263,10 +264,12 @@ doc_events = {
 		"on_submit": [
 			"trade_import.stock_comptable.on_submit_stock_voucher",
 			"trade_import.dossier.costs.invoice_on_submit",
+			"trade_import.dossier.receipts.goods_invoice_on_change",
 		],
 		"on_cancel": [
 			"trade_import.stock_comptable.on_cancel_stock_voucher",
 			"trade_import.dossier.costs.invoice_on_cancel",
+			"trade_import.dossier.receipts.goods_invoice_on_change",
 		],
 	},
 	"Subcontracting Receipt": {

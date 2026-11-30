@@ -7,7 +7,7 @@ from frappe import _
 from frappe.query_builder.custom import ConstantColumn
 from frappe.utils import flt
 
-from trade_import.dossier import rules, split
+from trade_import.dossier import access, rules, split
 
 
 def keep_cost_amounts(doc) -> None:
@@ -203,8 +203,9 @@ def refresh_costs(dossier: str, ignore_document: str | None = None) -> None:
 	A cost type with an invoice but no line on the Dossier gets a line with the type's default
 	method. `couts_finalises` is set when a voucher is submitted and no cost invoice or cash entry is
 	left unclaimed. The save sets `from_linked_document`, which skips the user guards on the item lines.
+	The Dossier row is locked first, as in `create_voucher` and `voucher_validate`.
 	"""
-	doc = frappe.get_doc("Dossier Importation", dossier)
+	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
 	cost_lines = _cost_lines(dossier, ignore_document)
 	actual: dict[str, float] = {}
 	posted: dict[str, float] = {}
@@ -473,14 +474,20 @@ def _charge_type_row(doc, type_frais: str):
 	)
 
 
-def stock_reception_lines(doc) -> list:
-	"""The received lines that take costs: stock items only, no fixed asset (one rule for all callers)."""
-	stock_items = {
+def costed_items(codes) -> set[str]:
+	"""The items that take costs: stock items only, no fixed asset (one rule for all callers)."""
+	return {
 		code
-		for code in {row.item_code for row in doc.receptions}
-		if frappe.get_cached_value("Item", code, "is_stock_item")
+		for code in set(codes)
+		if code
+		and frappe.get_cached_value("Item", code, "is_stock_item")
 		and not frappe.get_cached_value("Item", code, "is_fixed_asset")
 	}
+
+
+def stock_reception_lines(doc) -> list:
+	"""The received lines that take costs (`costed_items`)."""
+	stock_items = costed_items(row.item_code for row in doc.receptions)
 	return [row for row in doc.receptions if row.item_code in stock_items]
 
 
@@ -663,9 +670,18 @@ def create_voucher(dossier: str) -> str:
 
 	The Dossier row is locked for the transaction (as in `voucher_validate`): two vouchers made or
 	submitted at the same moment cannot both take the same cost.
+
+	The user needs write on the Dossier (checked before the lock) and `access.require_finalise`;
+	the draft is written by the server, and submitting it needs the user's own Landed Cost Voucher
+	rights.
 	"""
+	# Rights first, before the row lock. A user without write on Dossier Importation is refused
+	# before any name is looked up, so learns nothing. A user with write but limited by a User
+	# Permission can still tell a missing name (not found) from one out of reach (not permitted).
+	frappe.has_permission("Dossier Importation", "write", throw=True)
+	frappe.has_permission("Dossier Importation", "write", dossier, throw=True)
 	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
-	doc.check_permission("write")
+	access.require_finalise()
 	_check_dossier_open(doc.name)
 	if frappe.db.exists("Landed Cost Voucher", {"dossier_importation": dossier, "docstatus": 0}):
 		frappe.throw(_("Un brouillon de bon de coût d'achat existe déjà pour ce dossier."))
@@ -729,7 +745,8 @@ def create_voucher(dossier: str) -> str:
 		)
 	for invoice, amount in plan.invoices.items():
 		voucher.append("vendor_invoices", {"vendor_invoice": invoice, "amount": amount})
-	voucher.insert()
+	# access.require_finalise() is the gate: ERPNext gives Landed Cost Voucher to Stock Manager only
+	voucher.insert(ignore_permissions=True)
 	return voucher.name
 
 
@@ -803,9 +820,48 @@ def voucher_before_cancel(doc, method=None) -> None:
 		)
 
 
-def _refresh_after_voucher(doc) -> None:
+def _dossiers_of_voucher(doc) -> list[str]:
+	"""The Dossiers whose figures a voucher changes: its own, or those of the receipt rows it lists.
+
+	A voucher made outside the Dossier flow (no `dossier_importation`) on a receipt row of a Dossier
+	changes that row's valuation too. One query by primary keys finds them; a voucher on no Dossier
+	receipt finds none.
+	"""
 	if doc.get("dossier_importation"):
-		refresh_costs(doc.dossier_importation)
+		return [doc.dossier_importation]
+	rows = list(
+		{row.purchase_receipt_item for row in doc.get("items") or [] if row.get("purchase_receipt_item")}
+	)
+	if not rows:
+		return []
+	item = frappe.qb.DocType("Purchase Receipt Item")
+	receipt = frappe.qb.DocType("Purchase Receipt")
+	return sorted(
+		set(
+			frappe.qb.from_(item)
+			.join(receipt)
+			.on(item.parent == receipt.name)
+			.select(receipt.dossier_importation)
+			.distinct()
+			.where(
+				item.name.isin(rows)
+				& receipt.dossier_importation.isnotnull()
+				& (receipt.dossier_importation != "")
+			)
+			.run(pluck=True)
+		)
+	)
+
+
+def _refresh_after_voucher(doc) -> None:
+	"""Any submitted or cancelled voucher refreshes the Dossiers whose rows it values.
+
+	The charges of a voucher made outside the Dossier are in the rows' valuation (the actual cost),
+	but such a voucher is not one of the Dossier's: a row is covered only by the Dossier's own
+	vouchers (`pricing._received_rows`).
+	"""
+	for dossier in _dossiers_of_voucher(doc):
+		refresh_costs(dossier)
 
 
 def voucher_on_submit(doc, method=None) -> None:

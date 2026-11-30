@@ -1,14 +1,14 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint
+from frappe.utils import cint, flt
 
 
 class TradeImportSettings(Document):
 	"""Single settings DocType controlling white-label Trade Import options."""
 
 	def validate(self):
-		"""Drop duplicate currency rows and refuse a disabled currency."""
+		"""Drop duplicate currency rows; refuse a disabled currency, a negative markup or a default list that cannot take prices."""
 		currencies = []
 		for row in self.supplier_currencies:
 			if not row.currency or row.currency in currencies:
@@ -17,6 +17,15 @@ class TradeImportSettings(Document):
 				frappe.throw(_("La devise {0} est désactivée.").format(row.currency))
 			currencies.append(row.currency)
 		self.set("supplier_currencies", [{"currency": currency} for currency in currencies])
+		if flt(self.get("taux_marge_defaut")) < 0:
+			frappe.throw(_("Le taux de marge par défaut ne peut pas être négatif."))
+		if self.get("liste_prix_vente_defaut"):
+			from trade_import.dossier.pricing import price_list_problem
+
+			# the currency is checked against each Dossier's company, when the default is applied
+			problem = price_list_problem(self.liste_prix_vente_defaut, None)
+			if problem:
+				frappe.throw(problem)
 
 	def on_update(self):
 		"""Create the payable accounts of any newly listed currency, for every existing company.

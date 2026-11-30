@@ -69,3 +69,29 @@ class TestPackingValues(UnitTestCase):
 
 	def test_nothing_known_gives_zero_and_no_source(self):
 		self.assertEqual(rules.packing_values("", 0, 0, 100, 0, 0), (0.0, 0.0, ""))
+
+
+class TestLandedUnitCost(UnitTestCase):
+	def test_goods_plus_charges_per_stock_unit(self):
+		self.assertEqual(rules.landed_unit_cost(3147, 0, 100, 2), 31.47)
+		self.assertEqual(rules.landed_unit_cost(2700, 357.14, 100, 2), 30.57)
+		self.assertEqual(rules.landed_unit_cost(540, 92.86, 10, 2), 63.29)
+
+	def test_no_quantity_gives_zero(self):
+		self.assertEqual(rules.landed_unit_cost(100, 10, 0, 2), 0.0)
+
+
+class TestSuggestedPrice(UnitTestCase):
+	def test_a_markup_on_cost(self):
+		self.assertEqual(rules.suggested_price(31.47, 25, 2), 39.34)
+		self.assertEqual(rules.suggested_price(63.40, 25, 2), 79.25)
+		self.assertEqual(rules.suggested_price(30.57, 25, 2), 38.21)
+
+	def test_only_the_result_is_rounded(self):
+		# the estimated unit costs of the worked example, kept to 6 decimals
+		self.assertEqual(rules.suggested_price(30.5714, 25, 2), 38.21)
+		self.assertEqual(rules.suggested_price(63.286, 25, 2), 79.11)
+		self.assertEqual(rules.suggested_price(0.0451, 25, 4), 0.0564)
+
+	def test_no_markup_gives_the_cost(self):
+		self.assertEqual(rules.suggested_price(31.47, 0, 2), 31.47)

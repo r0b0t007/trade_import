@@ -6,7 +6,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
-from trade_import.dossier import costs, rules
+from trade_import.dossier import access, costs, pricing, rules
 from trade_import.dossier.lines import available_qty, check_stock_items
 
 
@@ -221,3 +221,64 @@ def close_dossier(dossier: str) -> None:
 	doc.status = rules.STATUS_CLOSED
 	doc.flags.from_linked_document = True
 	doc.save()
+
+
+MAX_REOPEN_REASON = 500
+
+
+@frappe.whitelist()
+def reopen_dossier(dossier: str, reason: str) -> str:
+	"""Reopen a closed Dossier: an import manager only, with a reason logged as an "Info" comment.
+
+	An "Info" comment is a timeline entry: the form offers its author no edit, unlike a user comment.
+	The status change is in the Dossier's Version as well.
+
+	The status is computed again from the documents, as for any refresh, so a Dossier whose costs
+	are still covered goes back to "Coûts finalisés" and a late cost then reopens the costs. It
+	saves through the server path (`from_linked_document`): a user save of a closed Dossier is
+	refused, and the only way out of "Clôturé" is this method.
+	"""
+	access.require_import_manager(_("Seul un responsable des importations peut rouvrir un dossier."))
+	# rights first (doctype, then this document), so a refused user never takes the row lock
+	frappe.has_permission("Dossier Importation", "write", throw=True)
+	frappe.has_permission("Dossier Importation", "write", dossier, throw=True)
+	reason = (reason or "").strip()
+	if not reason:
+		frappe.throw(_("Indiquez le motif de la réouverture."), title=_("Motif requis"))
+	if len(reason) > MAX_REOPEN_REASON:
+		frappe.throw(
+			_("Le motif ne peut pas dépasser {0} caractères.").format(MAX_REOPEN_REASON),
+			title=_("Motif trop long"),
+		)
+	doc = frappe.get_doc("Dossier Importation", dossier, for_update=True)
+	if doc.status != rules.STATUS_CLOSED:
+		frappe.throw(_("Le dossier {0} n'est pas clôturé.").format(frappe.bold(doc.name)))
+	doc.status = None  # compute_status keeps "Clôturé"; cleared, the save computes it again
+	doc.flags.from_linked_document = True
+	doc.save()
+	doc.add_comment("Info", _("Dossier rouvert. Motif : {0}").format(frappe.utils.escape_html(reason)))
+	return doc.status
+
+
+@frappe.whitelist()
+def get_markup_default() -> float:
+	"""The settings' markup, shown on a new Dossier's form (before_insert applies it when unset)."""
+	frappe.has_permission("Dossier Importation", "create", throw=True)
+	return flt(frappe.get_single_value("Trade Import Settings", "taux_marge_defaut"))
+
+
+@frappe.whitelist()
+def get_price_dialog(dossier: str) -> dict:
+	"""The stored costing rows, current prices and warnings the update dialog shows, read when it opens."""
+	return pricing.price_dialog(dossier)
+
+
+@frappe.whitelist()
+def update_prices(dossier: str, prices: list[dict] | str, modified: str | None = None) -> dict:
+	"""Write the ticked suggested prices to the Dossier's selling price list (the update dialog).
+
+	`modified`: the Dossier's, as `get_price_dialog` returned it.
+	"""
+	if isinstance(prices, str):
+		prices = json.loads(prices)
+	return pricing.update_prices(dossier, prices, modified)

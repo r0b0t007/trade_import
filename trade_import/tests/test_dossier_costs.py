@@ -7,6 +7,7 @@ from frappe.utils import flt
 
 from trade_import.dossier import api, costs
 from trade_import.tests.test_dossier_importation import DossierTestCase, make_supplier
+from trade_import.tests.utils import as_user, make_user
 
 SHIPPED = {
 	"Fret international": "Poids",
@@ -446,6 +447,38 @@ class TestServerOwnedState(CostTestCase):
 		dossier.remarques = "Modifié après la clôture"
 		with self.assertRaisesRegex(frappe.ValidationError, "est clôturé"):
 			dossier.save()
+
+	def test_a_user_save_keeps_the_order_figures_of_a_line(self):
+		order = self.order()  # 100 x 2.5 EUR at 10.8
+		dossier = self.dossier()
+		api.add_order_lines(dossier.name, [order.items[0].name])
+		dossier.reload()
+		row = dossier.articles[0]
+		# what a REST client could send: other figures than the order's
+		row.item_code = "_Test DI Freight"
+		row.currency, row.rate, row.exchange_rate, row.conversion_factor = "USD", 1, 20, 3
+		order_uom = row.uom
+		row.uom = "Kg"
+		dossier.save()
+		dossier.reload()
+		row = dossier.articles[0]
+		self.assertEqual(
+			(row.item_code, row.currency, flt(row.rate), flt(row.exchange_rate), flt(row.conversion_factor)),
+			(self.item_code, "EUR", 2.5, 10.8, 1),
+		)
+		self.assertEqual(row.uom, order_uom)
+		self.assertEqual(
+			(flt(row.stock_qty), flt(row.valeur_mad), flt(dossier.total_valeur_mad)), (100, 2700, 2700)
+		)
+
+	def test_a_user_save_keeps_the_rate_of_the_receipt(self):
+		dossier = self.received_dossier()  # received at the order's 10.8
+		dossier.articles[0].exchange_rate = 99
+		dossier.save()
+		dossier.reload()
+		self.assertEqual(
+			(flt(dossier.articles[0].exchange_rate), flt(dossier.articles[0].valeur_mad)), (10.8, 2700)
+		)
 
 	def test_a_user_save_cannot_change_the_reception_rows(self):
 		dossier = self.two_item_dossier()
@@ -927,6 +960,63 @@ class TestVoucherGuards(CostTestCase):
 			"Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg", "volume_par_unite": 0.01}
 		)
 		return self.received_dossier()
+
+	def other_cost_center(self):
+		parent = frappe.db.get_value("Cost Center", {"company": self.company, "is_group": 1}, "name")
+		return (
+			frappe.get_doc(
+				{
+					"doctype": "Cost Center",
+					"cost_center_name": "_Test DI Centre",
+					"parent_cost_center": parent,
+					"company": self.company,
+					"is_group": 0,
+				}
+			)
+			.insert(ignore_permissions=True)
+			.name
+		)
+
+	def make_project(self):
+		return (
+			frappe.get_doc({"doctype": "Project", "project_name": "_Test DI Projet", "company": self.company})
+			.insert(ignore_permissions=True)
+			.name
+		)
+
+	def allow_invoice_repost(self):
+		"""ERPNext reposts an invoice whose cost centre or project changes after submit, if its type may be reposted."""
+		self.addCleanup(frappe.clear_document_cache, "Accounts Settings", "Accounts Settings")
+		settings = frappe.get_single("Accounts Settings")
+		if not any(
+			row.document_type == "Purchase Invoice" for row in settings.get("repost_allowed_types") or []
+		):
+			settings.append("repost_allowed_types", {"document_type": "Purchase Invoice"})
+			settings.save()
+
+	def test_the_cost_centre_of_a_submitted_cost_line_can_change(self):
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		cost_center = self.other_cost_center()
+		self.allow_invoice_repost()
+		invoice.reload()
+		invoice.items[0].cost_center = cost_center
+		invoice.save()
+		self.assertEqual(
+			frappe.db.get_value("Purchase Invoice Item", invoice.items[0].name, "cost_center"), cost_center
+		)
+
+	def test_the_project_of_a_submitted_cost_line_can_change(self):
+		dossier = self.weighted_dossier()
+		invoice = self.cost_invoice(dossier, ("Fret international", 400))
+		project = self.make_project()
+		self.allow_invoice_repost()
+		invoice.reload()
+		invoice.items[0].project = project
+		invoice.save()
+		self.assertEqual(
+			frappe.db.get_value("Purchase Invoice Item", invoice.items[0].name, "project"), project
+		)
 
 	def test_deleting_the_invoice_row_of_a_draft_is_refused(self):
 		dossier = self.weighted_dossier()
@@ -2160,10 +2250,11 @@ class TestCashCosts(CostTestCase):
 		name = self.cash(dossier, justificatif=receipt)
 		self.assertEqual(self.attachments(receipt), [("Journal Entry", name, "justificatif")])
 
-	def test_a_hand_made_entry_gets_its_receipt_attached_on_submit(self):
+	def test_a_hand_made_entry_gets_its_receipt_attached_on_save(self):
 		dossier = self.weighted_dossier()
 		receipt = self.receipt("reçu d'une écriture faite à la main")
 		entry = self.hand_made_entry(dossier, justificatif=receipt).insert()
+		self.assertEqual(self.attachments(receipt), [("Journal Entry", entry.name, "justificatif")])
 		entry.submit()
 		self.assertEqual(self.attachments(receipt), [("Journal Entry", entry.name, "justificatif")])
 
@@ -2180,3 +2271,169 @@ class TestCashCosts(CostTestCase):
 			sorted(self.attachments(receipt), key=lambda a: a[0]),
 			[("Dossier Importation", dossier.name, None), ("Journal Entry", name, "justificatif")],
 		)  # Frappe gives the entry its own File record for the same file
+
+
+class TestReopen(CostTestCase):
+	def closed_dossier(self):
+		frappe.db.set_value("Item", self.item_code, {"weight_per_unit": 2, "weight_uom": "Kg"})
+		dossier = self.received_dossier()
+		self.cost_invoice(dossier, ("Fret international", 400))
+		frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name)).submit()
+		api.close_dossier(dossier.name)
+		dossier.reload()
+		self.assertEqual(dossier.status, "Clôturé")
+		return dossier
+
+	def comments(self, dossier):
+		return frappe.get_all(
+			"Comment",
+			filters={
+				"reference_doctype": "Dossier Importation",
+				"reference_name": dossier.name,
+				"comment_type": "Info",
+			},
+			pluck="content",
+		)
+
+	def status(self, dossier):
+		return frappe.db.get_value("Dossier Importation", dossier.name, "status")
+
+	def test_reopening_logs_the_reason_and_computes_the_status_again(self):
+		dossier = self.closed_dossier()
+		status = api.reopen_dossier(dossier.name, "  Redressement des droits de douane  ")
+		self.assertEqual(status, "Coûts finalisés")
+		self.assertEqual(self.status(dossier), "Coûts finalisés")
+		comments = self.comments(dossier)
+		self.assertEqual(len(comments), 1)
+		self.assertIn("Dossier rouvert. Motif : Redressement des droits de douane", comments[0])
+
+	def test_the_reason_is_logged_as_an_info_comment_its_author_cannot_edit(self):
+		dossier = self.closed_dossier()
+		api.reopen_dossier(dossier.name, "Redressement des droits de douane")
+		comments = frappe.get_all(
+			"Comment",
+			filters={"reference_doctype": "Dossier Importation", "reference_name": dossier.name},
+			fields=["comment_type", "content"],
+		)
+		reopened = [row for row in comments if "Dossier rouvert" in (row.content or "")]
+		# an Info comment is a timeline entry: the form offers no edit of it, unlike a user comment
+		self.assertEqual([row.comment_type for row in reopened], ["Info"])
+
+	def test_a_late_cost_is_accepted_after_reopening(self):
+		dossier = self.closed_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "clôturé"):
+			self.cost_invoice(dossier, ("Droits de douane", 120))
+		api.reopen_dossier(dossier.name, "Redressement des droits de douane")
+		late = self.cost_invoice(dossier, ("Droits de douane", 120))
+		dossier.reload()
+		self.assertEqual(dossier.status, "Réceptionné")  # a late invoice reopens the costs
+		voucher = frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name))
+		self.assertEqual([row.vendor_invoice for row in voucher.vendor_invoices], [late.name])
+
+	def test_the_dossier_is_costed_again_and_can_be_closed_again(self):
+		dossier = self.closed_dossier()
+		before = flt(dossier.prix[0].cout_unitaire)
+		api.reopen_dossier(dossier.name, "Redressement")
+		self.cost_invoice(dossier, ("Droits de douane", 120))
+		frappe.get_doc("Landed Cost Voucher", costs.create_voucher(dossier.name)).submit()
+		dossier.reload()
+		self.assertEqual(dossier.status, "Coûts finalisés")
+		self.assertGreater(flt(dossier.prix[0].cout_unitaire), before)
+		api.close_dossier(dossier.name)
+		self.assertEqual(self.status(dossier), "Clôturé")
+
+	def test_a_reason_is_required(self):
+		dossier = self.closed_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "motif"):
+			api.reopen_dossier(dossier.name, "   ")
+		self.assertEqual(self.status(dossier), "Clôturé")
+
+	def test_only_a_closed_dossier_can_be_reopened(self):
+		dossier = self.received_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "n'est pas clôturé"):
+			api.reopen_dossier(dossier.name, "Essai")
+
+	def test_other_roles_cannot_reopen(self):
+		dossier = self.closed_dossier()
+		with as_user(make_user("_test_di_purchase_manager@example.com", "Purchase Manager", case=self)):
+			with self.assertRaises(frappe.PermissionError):
+				api.reopen_dossier(dossier.name, "Redressement")
+		self.assertEqual(self.status(dossier), "Clôturé")
+
+	def test_an_import_manager_can_reopen(self):
+		dossier = self.closed_dossier()
+		with as_user(make_user("_test_di_import@example.com", "Responsable Import", case=self)):
+			self.assertEqual(api.reopen_dossier(dossier.name, "Redressement"), "Coûts finalisés")
+		self.assertEqual(self.status(dossier), "Coûts finalisés")
+		(comment,) = self.comments(dossier)
+		self.assertIn("Dossier rouvert. Motif : Redressement", comment)
+
+	def test_an_import_manager_limited_to_another_company_cannot_reopen_and_does_not_lock(self):
+		dossier = self.closed_dossier()
+		other = frappe.get_doc(
+			{
+				"doctype": "Company",
+				"company_name": "_Test DI Other Reopen",
+				"abbr": "TDP",
+				"default_currency": self.company_currency,
+				"country": frappe.db.get_value("Company", self.company, "country"),
+			}
+		).insert(ignore_permissions=True)
+		user = make_user("_test_di_import_other@example.com", "Responsable Import", case=self)
+		permission = frappe.get_doc(
+			{"doctype": "User Permission", "user": user, "allow": "Company", "for_value": other.name}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "User Permission", permission.name, force=True)
+		frappe.clear_cache(user=user)
+		real_get_doc = frappe.get_doc
+		locked = []
+
+		def spy(*args, **kwargs):
+			if kwargs.get("for_update"):
+				locked.append(args)
+			return real_get_doc(*args, **kwargs)
+
+		with as_user(user), patch.object(frappe, "get_doc", spy), self.assertRaises(frappe.PermissionError):
+			api.reopen_dossier(dossier.name, "Redressement")
+		self.assertEqual(locked, [])
+		self.assertEqual(self.status(dossier), "Clôturé")
+
+	def test_the_reason_is_capped_at_500_characters(self):
+		dossier = self.closed_dossier()
+		with self.assertRaisesRegex(frappe.ValidationError, "500"):
+			api.reopen_dossier(dossier.name, "x" * 501)
+		self.assertEqual(self.status(dossier), "Clôturé")
+		self.assertEqual(api.reopen_dossier(dossier.name, "x" * 500), "Coûts finalisés")
+
+	def test_reopen_recomputes_the_status_from_the_documents(self):
+		# simulates a voucher cancelled outside the app (a closed Dossier refuses it through the app)
+		dossier = self.closed_dossier()
+		voucher = frappe.get_all(
+			"Landed Cost Voucher",
+			filters={"dossier_importation": dossier.name, "docstatus": 1},
+			pluck="name",
+		)[0]
+		# a closed Dossier refuses the cancel through the form: the guard is lifted for this one cancel
+		with patch.object(costs, "_check_dossier_open"):
+			frappe.get_doc("Landed Cost Voucher", voucher).cancel()
+		self.assertEqual(self.status(dossier), "Clôturé")
+		self.assertEqual(api.reopen_dossier(dossier.name, "Voucher annulé"), "Réceptionné")
+		self.assertEqual(self.status(dossier), "Réceptionné")
+
+	def test_a_plain_save_or_set_value_does_not_reopen(self):
+		dossier = self.closed_dossier()
+		doc = frappe.get_doc("Dossier Importation", dossier.name)
+		doc.status = "Coûts finalisés"
+		with self.assertRaisesRegex(frappe.ValidationError, "clôturé"):
+			doc.save()
+		with self.assertRaises(frappe.ValidationError):
+			frappe.client.set_value("Dossier Importation", dossier.name, "status", "Coûts finalisés")
+		self.assertEqual(self.status(dossier), "Clôturé")
+
+	def test_the_reason_is_escaped_in_the_comment(self):
+		dossier = self.closed_dossier()
+		api.reopen_dossier(dossier.name, "<b>Redressement</b>")
+		comments = self.comments(dossier)
+		self.assertEqual(len(comments), 1)
+		self.assertIn("&lt;b&gt;Redressement&lt;/b&gt;", comments[0])
+		self.assertNotIn("<b>", comments[0])

@@ -72,3 +72,21 @@ def packing_values(
 METHOD_VALUE, METHOD_QTY, METHOD_WEIGHT, METHOD_VOLUME = "Valeur", "Quantité", "Poids", "Volume"
 METHOD_PERCENT, METHOD_MANUAL = "Pourcentage", "Montant manuel"
 METHODS = (METHOD_VALUE, METHOD_QTY, METHOD_WEIGHT, METHOD_VOLUME, METHOD_PERCENT, METHOD_MANUAL)
+
+
+# Where the unit cost of a costing row comes from.
+SOURCE_ESTIMATE, SOURCE_ACTUAL = "Estimé", "Réel"
+# Methods that split on a figure of the item line itself (percentage and manual are keyed by receipt rows).
+BASIS_METHODS = (METHOD_VALUE, METHOD_QTY, METHOD_WEIGHT, METHOD_VOLUME)
+
+
+def landed_unit_cost(value: float, charges: float, stock_qty: float, precision: int) -> float:
+	"""Landed cost per stock unit: (goods value + charges) / stock quantity, rounded; 0 without a quantity."""
+	if not flt(stock_qty):
+		return 0.0
+	return flt((flt(value) + flt(charges)) / flt(stock_qty), precision)
+
+
+def suggested_price(unit_cost: float, markup_percent: float, precision: int) -> float:
+	"""Selling price at a markup on cost: unit cost x (1 + markup / 100), only the result rounded to `precision`."""
+	return flt(flt(unit_cost) * (1 + flt(markup_percent) / 100), precision)
