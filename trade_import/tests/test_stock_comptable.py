@@ -1,3 +1,6 @@
+import importlib.util
+from unittest.mock import patch
+
 import frappe
 from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
@@ -178,9 +181,23 @@ def _get_real_stock_qty(item_code: str, warehouse: str) -> float:
 	return flt(frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, "actual_qty"))
 
 
+def _allow_invoice_cancellation(test) -> None:
+	"""These tests cancel invoices. Where morocco_localization numbers invoices at validation, an
+	invoice with a legal number cannot be cancelled: turn that off for this test only (mocked, so
+	nothing reaches the site's settings or cache)."""
+	if "morocco_localization" not in frappe.get_installed_apps():
+		return
+	if importlib.util.find_spec("morocco_localization.invoice_numbering") is None:
+		return
+	patcher = patch("morocco_localization.invoice_numbering.is_enabled", return_value=False)
+	patcher.start()
+	test.addCleanup(patcher.stop)
+
+
 class TestStockComptable(IntegrationTestCase):
 	def setUp(self):
 		super().setUp()
+		_allow_invoice_cancellation(self)
 		(
 			self.company,
 			self.currency,
