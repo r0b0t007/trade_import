@@ -198,13 +198,16 @@ fixtures = [
 # -----------
 # Permissions evaluated in scripted ways
 
-# permission_query_conditions = {
-# 	"Event": "frappe.desk.doctype.event.event.get_permission_query_conditions",
-# }
-#
-# has_permission = {
-# 	"Event": "frappe.desk.doctype.event.event.has_permission",
-# }
+# Cost confidentiality: these only deny, on top of Frappe's and ERPNext's own rules.
+permission_query_conditions = {
+	"Number Card": "trade_import.cost_confidentiality.number_card_query_conditions",
+	"Payment Entry": "trade_import.cost_confidentiality.payment_entry_query_conditions",
+}
+
+has_permission = {
+	"Number Card": "trade_import.cost_confidentiality.number_card_has_permission",
+	"Payment Entry": "trade_import.cost_confidentiality.payment_entry_has_permission",
+}
 
 # Document Events
 # ---------------
@@ -323,9 +326,11 @@ doc_events = {
 # Overriding Methods
 # ------------------------------
 #
-# override_whitelisted_methods = {
-# 	"frappe.desk.doctype.event.event.get_events": "trade_import.event.get_events"
-# }
+# The desk computes a Number Card from the card it sends, not the saved one: check it first.
+override_whitelisted_methods = {
+	"frappe.desk.doctype.number_card.number_card.get_result": "trade_import.cost_confidentiality.get_number_card_result",
+	"frappe.desk.doctype.number_card.number_card.get_percentage_difference": "trade_import.cost_confidentiality.get_number_card_percentage_difference",
+}
 #
 # each overriding function accepts a `data` argument;
 # generated from the base implementation of the doctype dashboard,
