@@ -5,7 +5,8 @@ A. Selling below the reference price needs an approving role. When `role_vente_s
    that role when:
    - an item's rate is below its reference price by more than one smallest unit of the rate
      precision (0.01 for 2 decimals);
-   - an item has no reference price and `prix_absent_exige_validation` is on (default);
+   - an item has no reference price, unless `autoriser_vente_sans_prix_reference` is on (an
+     opt-out, so an unset field or a tenant fixture without it keeps the approval);
    - the document has a header discount.
    Saving a draft stays allowed: a salesperson prepares the document and the approver submits it.
    System Manager is not exempt: only the role set here approves.
@@ -14,9 +15,18 @@ A. Selling below the reference price needs an approving role. When `role_vente_s
    customer's default price list (customer, then customer group, as ERPNext picks it), then the
    Selling Settings default, then the document's own list. Either way the price is read from Item
    Price with ERPNext's own lookup (UOM and packing unit, party price, variant template) and
-   converted to the document's currency: the document's `price_list_rate` (which the client can
-   send) and its choice of price list prove nothing. A document on a cheaper list than the
-   customer's therefore needs approval.
+   converted to the document's currency at the system exchange rate of the document's date
+   (Currency Exchange, ERPNext's get_exchange_rate for selling), never with the document's own
+   editable conversion rates; without such a rate the document is refused. The document's
+   `price_list_rate` (which the client can send) and its choice of price list prove nothing. A
+   document on a cheaper list than the customer's therefore needs approval.
+
+   Taxes: ERPNext has no HT/TTC flag on a price list. `liste_prix_reference_ttc` says the
+   reference prices include VAT. A row's rate includes VAT when the document has taxes "included in
+   the printed rate". The comparison is made HT with HT or TTC with TTC, from the document's "On Net
+   Total" taxes (with the item's own tax template rates). With an included tax of another charge
+   type, ERPNext's net rate of the row is used as the HT rate; it also takes the header discount
+   off, which can only make the check stricter.
 
    Not checked:
    - returns and credit notes: they give back what was sold, at the price it was sold;
@@ -26,21 +36,27 @@ A. Selling below the reference price needs an approving role. When `role_vente_s
      note is checked;
    - free items of a product-discount pricing rule.
 
-   A row made with a pricing rule passes when its rate is at least what the rules named on the row
-   give (Rate rules, discount percentages and amounts read from the rules, in their most
-   favourable reading when several apply). A row made from a submitted source document (an
-   order's row in `so_detail`, a quotation's in `quotation_item`) passes when the source is for
-   the same customer, item and UOM and the rate is the same or higher: the source was submitted,
-   so approved if it needed approval. A header discount passes when every row comes from such
-   sources and none had a smaller one.
+   A row made with a pricing rule passes when its rate is at least what the rules give (Rate
+   rules, discount percentages and amounts read from the rules, in their most favourable reading
+   when several apply). Only rules named on the row that ERPNext itself selects for that row
+   (item, customer, quantity, company, dates, coupon) count, and none when the document ignores
+   pricing rules: a rule name typed into the row proves nothing. A row made from a submitted
+   source document (an order's row in `so_detail`, a quotation's in `quotation_item`) passes when
+   the source is for the same customer, item and UOM and the rate is the same or higher: the source
+   was submitted, so approved if it needed approval. A header discount passes when every row comes
+   from such sources, with the same « appliquer la remise sur » and no smaller percentage; a
+   discount amount is shared out: what other submitted documents made from the same sources
+   already took is deducted.
 
    POS Invoice: checked like a Sales Invoice, so a cashier who sells below the reference needs the
    role. To keep cashiers at list price, disable rate and discount changes in the POS Profile.
 
    « Mise à jour des articles » on a submitted Quotation or Sales Order (ERPNext
-   update_child_qty_rate) changes rates without a new submission: it is overridden to re-check
-   every new row and every row whose rate went down, after ERPNext's update, in the same
-   transaction.
+   update_child_qty_rate) changes rows without a new submission: it is overridden to re-check,
+   after ERPNext's update and in the same transaction, every new row and every row whose rate went
+   down (by any amount: no tolerance, so it cannot be lowered a cent at a time), whose UOM or
+   conversion factor changed, or whose quantity went up. An approval covers the quantity approved:
+   raising it, or adding rows under a header discount, needs the role again.
 
 B. Salespeople limited to their own customers. When `limiter_commerciaux` is on, a user with
    `role_commercial_limite` sees only the customers whose sales team holds one of their sales
@@ -56,16 +72,18 @@ Every permission rule here only denies, on top of Frappe's and ERPNext's own: Fr
 soon as one `has_permission` hook returns a falsy value (frappe.permissions.has_controller_permissions).
 """
 
+import json
+
 import frappe
-from erpnext import get_company_currency
-from erpnext.accounts.doctype.pricing_rule.utils import get_applied_pricing_rules
+from erpnext.accounts.doctype.pricing_rule.pricing_rule import update_args_for_pricing_rule
+from erpnext.accounts.doctype.pricing_rule.utils import get_applied_pricing_rules, get_pricing_rules
 from erpnext.accounts.party import get_default_price_list
 from erpnext.controllers import accounts_controller
 from erpnext.selling.doctype.quotation.quotation import get_existing_customer_name
 from erpnext.setup.utils import get_exchange_rate
 from erpnext.stock.get_item_details import get_price_list_rate_for
 from frappe import _
-from frappe.utils import cint, flt, fmt_money, getdate
+from frappe.utils import cint, flt, fmt_money, format_date, getdate, nowdate
 from frappe.utils.caching import request_cache
 
 SETTINGS_DOCTYPE = "Trade Import Settings"
@@ -115,17 +133,31 @@ def _reference_price_list(doc) -> str | None:
 	)
 
 
+def _document_date(doc):
+	return doc.get("transaction_date") or doc.get("posting_date") or nowdate()
+
+
 def _to_document_currency(doc, currency: str | None) -> float:
-	"""Factor that turns an amount in `currency` into the document's currency."""
+	"""Factor that turns an amount in `currency` into the document's currency, at the system rate of
+	the document's date. The document's own conversion rates are typed by the user, so they are not
+	used. No rate: refused, the reference price cannot be known."""
 	if not currency or currency == doc.get("currency"):
 		return 1.0
-	conversion_rate = flt(doc.get("conversion_rate")) or 1.0
-	if currency == doc.get("price_list_currency") and flt(doc.get("plc_conversion_rate")):
-		return flt(doc.plc_conversion_rate) / conversion_rate
-	if currency == get_company_currency(doc.company):
-		return 1.0 / conversion_rate
-	date = doc.get("transaction_date") or doc.get("posting_date")
-	return flt(get_exchange_rate(currency, doc.currency, date, "for_selling")) or 1.0
+	date = _document_date(doc)
+	try:
+		rate = flt(get_exchange_rate(currency, doc.currency, date, "for_selling"))
+	except Exception:
+		rate = 0.0
+	if rate <= 0:
+		frappe.throw(
+			_(
+				"Aucun taux de change de {0} vers {1} au {2} : le prix de référence ne peut pas être "
+				"converti. Enregistrez ce taux dans Change de devise, puis validez à nouveau."
+			).format(currency, doc.currency, format_date(date)),
+			BelowPriceListError,
+			title=_("Validation requise"),
+		)
+	return rate
 
 
 def _reference_rate(doc, item, price_list: str | None) -> float:
@@ -139,7 +171,7 @@ def _reference_rate(doc, item, price_list: str | None) -> float:
 		stock_uom=item.get("stock_uom"),
 		conversion_factor=flt(item.get("conversion_factor")) or 1.0,
 		qty=item.get("qty"),
-		transaction_date=doc.get("transaction_date") or doc.get("posting_date"),
+		transaction_date=_document_date(doc),
 		batch_no=item.get("batch_no"),
 		price_list_uom_dependant=frappe.get_cached_value("Price List", price_list, "price_not_uom_dependent"),
 	)
@@ -150,19 +182,64 @@ def _reference_rate(doc, item, price_list: str | None) -> float:
 	return flt(rate) * _to_document_currency(doc, currency)
 
 
-def _pricing_rule_floor(doc, item, list_rate: float) -> float | None:
-	"""The lowest rate the pricing rules named on the row give, or None when none applies.
+def _selected_pricing_rules(doc, item, list_rate: float) -> set[str]:
+	"""The pricing rules ERPNext itself selects for this row (item, customer, quantity, company,
+	dates, coupon, conditions), whatever names the row carries. None when the document ignores
+	pricing rules: ERPNext does not re-select them then, so the row's names were not checked."""
+	if cint(doc.get("ignore_pricing_rule")) or not item.get("item_code"):
+		return set()
+	args = frappe._dict(
+		doctype=doc.doctype,
+		name=doc.name,
+		parenttype=doc.doctype,
+		parent=doc.name,
+		child_docname=item.name,
+		transaction_type="selling",
+		item_code=item.item_code,
+		qty=flt(item.get("qty")),
+		stock_qty=flt(item.get("stock_qty"))
+		or flt(item.get("qty")) * (flt(item.get("conversion_factor")) or 1),
+		uom=item.get("uom"),
+		stock_uom=item.get("stock_uom"),
+		conversion_factor=flt(item.get("conversion_factor")) or 1.0,
+		warehouse=item.get("warehouse"),
+		# the reference price, not the row's price_list_rate the client may send
+		price_list_rate=list_rate,
+		customer=_document_customer(doc),
+		quotation_to=doc.get("quotation_to"),
+		customer_group=doc.get("customer_group"),
+		territory=doc.get("territory"),
+		company=doc.get("company"),
+		currency=doc.get("currency"),
+		conversion_rate=doc.get("conversion_rate"),
+		price_list=doc.get("selling_price_list"),
+		plc_conversion_rate=doc.get("plc_conversion_rate"),
+		transaction_date=_document_date(doc),
+		campaign=doc.get("campaign"),
+		sales_partner=doc.get("sales_partner"),
+		coupon_code=doc.get("coupon_code"),
+	)
+	update_args_for_pricing_rule(args)
+	rules = get_pricing_rules(args, doc) or []
+	return {rule if isinstance(rule, str) else rule.get("name") for rule in rules if rule}
 
-	Rate rules give their rate (per the rule's UOM, as ERPNext applies it), discount rules take
-	their percentage and amount off the reference price. Several rules are read in the way most
-	favourable to the customer: the lowest rate, all discounts added up.
+
+def _pricing_rule_floor(doc, item, list_rate: float) -> float | None:
+	"""The lowest rate the pricing rules of the row give, or None when none applies.
+
+	Only the rules named on the row that ERPNext selects for it count. Rate rules give their rate
+	(per the rule's UOM, as ERPNext applies it), discount rules take their percentage and amount off
+	the reference price. Several rules are read in the way most favourable to the customer: the
+	lowest rate, all discounts added up.
 	"""
-	date = getdate(doc.get("transaction_date") or doc.get("posting_date"))
+	named = {name.strip() for name in get_applied_pricing_rules(item.get("pricing_rules")) if name}
+	names = named & _selected_pricing_rules(doc, item, list_rate) if named else set()
+	date = getdate(_document_date(doc))
 	rates, percentage, amount, found = [], 0.0, 0.0, False
-	for name in get_applied_pricing_rules(item.get("pricing_rules")):
+	for name in sorted(names):
 		rule = frappe.db.get_value(
 			"Pricing Rule",
-			name.strip(),
+			name,
 			[
 				"disable",
 				"selling",
@@ -187,7 +264,7 @@ def _pricing_rule_floor(doc, item, list_rate: float) -> float | None:
 			if rule.currency and rule.currency != doc.get("currency"):
 				continue  # ERPNext ignores such a rate too
 			uom = frappe.db.get_value(
-				"Pricing Rule Item Code", {"parent": name.strip(), "item_code": item.item_code}, "uom"
+				"Pricing Rule Item Code", {"parent": name, "item_code": item.item_code}, "uom"
 			)
 			factor = 1.0 if uom and uom == item.get("uom") else flt(item.get("conversion_factor")) or 1.0
 			rates.append(flt(rule.rate) * factor)
@@ -248,19 +325,59 @@ def _carried_from_source(doc, item, sources: dict, precision: int) -> bool:
 	)
 
 
-def _below_reference_items(doc, items=None) -> list[str]:
-	"""One line per row sold under its reference price, or without one when that needs approval."""
+def _tax_fraction(doc, item, included: bool) -> float:
+	"""The document's "On Net Total" tax rates for this row, included in the printed rate or not,
+	as a fraction (0.2 for 20 %). The item's tax template rate wins over the row's, as in ERPNext."""
+	try:
+		item_rates = json.loads(item.get("item_tax_rate") or "{}") or {}
+	except ValueError:
+		item_rates = {}
+	total = 0.0
+	for tax in doc.get("taxes") or []:
+		if (
+			bool(cint(tax.get("included_in_print_rate"))) != included
+			or tax.get("charge_type") != "On Net Total"
+		):
+			continue
+		total += flt(
+			item_rates[tax.account_head] if tax.get("account_head") in item_rates else tax.get("rate")
+		)
+	return total / 100
+
+
+def _comparable_rate(doc, item, list_includes_tax: bool) -> float:
+	"""The row's rate, HT when the reference list is HT and TTC when it is TTC."""
+	rate = flt(item.rate)
+	included = [tax for tax in doc.get("taxes") or [] if cint(tax.get("included_in_print_rate"))]
+	if bool(included) == list_includes_tax:
+		return rate
+	if list_includes_tax:
+		# an HT rate against a TTC list: add the document's taxes
+		return rate * (1 + _tax_fraction(doc, item, included=False))
+	if all(tax.get("charge_type") == "On Net Total" for tax in included):
+		return rate / (1 + _tax_fraction(doc, item, included=True))
+	# another kind of included tax: ERPNext's own HT rate (net of the header discount too)
+	return flt(item.get("net_rate"))
+
+
+def _below_reference_items(doc, items=None, use_sources=True) -> list[str]:
+	"""One line per row sold under its reference price, or without one when that needs approval.
+
+	With `use_sources` off, a row carried from an approved source is checked too (Update Items: a
+	raised quantity was not part of that approval)."""
+	settings = _settings()
 	price_list = _reference_price_list(doc)
-	missing_needs_approval = cint(_settings().get("prix_absent_exige_validation"))
-	sources = _source_rows(doc)
+	missing_needs_approval = not cint(settings.get("autoriser_vente_sans_prix_reference"))
+	list_includes_tax = bool(cint(settings.get("liste_prix_reference_ttc")))
+	sources = _source_rows(doc) if use_sources else {}
 	lines = []
 	for item in doc.items if items is None else items:
 		if cint(item.get("is_free_item")):
 			continue  # given by a product-discount pricing rule
 		precision = item.precision("rate")
-		rate = flt(item.rate, precision)
 		if _carried_from_source(doc, item, sources, precision):
 			continue
+		rate = flt(_comparable_rate(doc, item, list_includes_tax), precision)
 		list_rate = flt(_reference_rate(doc, item, price_list), precision)
 		floor = list_rate
 		if (item.get("pricing_rules") or "").strip():
@@ -304,9 +421,14 @@ def _header_discount_carried(doc) -> bool:
 	source_docs = frappe.get_all(
 		parent_doctype,
 		filters={"name": ("in", parents), "docstatus": 1},
-		fields=["additional_discount_percentage", "discount_amount"],
+		fields=["additional_discount_percentage", "discount_amount", "apply_discount_on"],
 	)
 	if len(source_docs) != len(parents):
+		return False
+	# 5 % of the grand total is not 5 % of the net total
+	if any(
+		(source.apply_discount_on or "") != (doc.get("apply_discount_on") or "") for source in source_docs
+	):
 		return False
 	percentage = flt(doc.get("additional_discount_percentage"))
 	if percentage:
@@ -316,9 +438,44 @@ def _header_discount_carried(doc) -> bool:
 			flt(percentage - flt(source.additional_discount_percentage), pct_precision) <= 0
 			for source in source_docs
 		)
-	# an amount: a partial invoice of the order carries a share of it, never more
+	# an amount: what the sources granted, less what other documents made from them already took
 	precision = doc.precision("discount_amount")
-	return flt(flt(doc.discount_amount) - sum(flt(s.discount_amount) for s in source_docs), precision) <= 0
+	left = sum(flt(source.discount_amount) for source in source_docs) - _discount_taken(doc, parents)
+	return flt(flt(doc.discount_amount) - left, precision) <= 0
+
+
+# Field of a row that names its source document, by DocType.
+SOURCE_PARENT_FIELDS = {
+	"Sales Order": "prevdoc_docname",
+	"Sales Invoice": "sales_order",
+	"POS Invoice": "sales_order",
+}
+
+
+def _discount_taken(doc, source_names: list[str]) -> float:
+	"""Header discount amounts of the other submitted documents of this DocType made from the same
+	source documents."""
+	field = SOURCE_PARENT_FIELDS.get(doc.doctype)
+	if not field or not source_names:
+		return 0.0
+	others = frappe.get_all(
+		f"{doc.doctype} Item",
+		filters={field: ("in", source_names), "docstatus": 1, "parent": ("!=", doc.name or "")},
+		pluck="parent",
+		distinct=True,
+	)
+	if not others:
+		return 0.0
+	filters = {"name": ("in", others), "docstatus": 1}
+	if frappe.get_meta(doc.doctype).has_field("is_return"):
+		filters["is_return"] = 0
+	return sum(
+		flt(amount) for amount in frappe.get_all(doc.doctype, filters=filters, pluck="discount_amount")
+	)
+
+
+def _has_header_discount(doc) -> bool:
+	return flt(doc.get("discount_amount")) > 0 or flt(doc.get("additional_discount_percentage")) > 0
 
 
 def _approval_needed(doc) -> bool:
@@ -342,13 +499,27 @@ def check_price_list_approval(doc, method=None):
 	problems = []
 	if lines := _below_reference_items(doc):
 		problems.append(_("Prix sous la référence pour : {0}.").format("; ".join(lines)))
-	has_header_discount = (
-		flt(doc.get("discount_amount")) > 0 or flt(doc.get("additional_discount_percentage")) > 0
-	)
-	if has_header_discount and not _header_discount_carried(doc):
+	if _has_header_discount(doc) and not _header_discount_carried(doc):
 		problems.append(_("Remise globale sur le document."))
 	if problems:
 		_refuse(problems)
+
+
+def _row_changed(item, before) -> bool:
+	"""True when an Update Items call added the row, lowered its rate (by any amount), changed its UOM
+	or conversion factor, or raised its quantity."""
+	if not before:
+		return True
+	return (
+		item.get("uom") != before.uom
+		or flt(
+			flt(item.get("conversion_factor")) - flt(before.conversion_factor),
+			item.precision("conversion_factor"),
+		)
+		!= 0
+		or flt(flt(item.rate) - flt(before.rate), item.precision("rate")) < 0
+		or flt(flt(item.qty) - flt(before.qty), item.precision("qty")) > 0
+	)
 
 
 @frappe.whitelist()
@@ -358,35 +529,36 @@ def update_child_qty_rate(
 	"""« Mise à jour des articles » of a submitted document (override of ERPNext's method).
 
 	ERPNext saves each changed row, then the document, without a submission: the rows' previous
-	rates are gone by the time any document hook runs. They are read here first; once ERPNext has
-	updated the document, every new row and every row whose rate went down is checked as at
-	submission. A refusal rolls the whole update back with the request.
+	values are gone by the time any document hook runs. They are read here first; once ERPNext has
+	updated the document, every row it added or changed in a way that needs a new approval (see
+	_row_changed) is checked as at submission, and added rows under a header discount need the role.
+	A refusal rolls the whole update back with the request.
 	"""
 	guarded = parent_doctype in ("Quotation", "Sales Order") and child_docname == "items"
 	previous = {}
 	if guarded:
-		previous = dict(
-			frappe.get_all(
+		previous = {
+			row.name: row
+			for row in frappe.get_all(
 				f"{parent_doctype} Item",
 				filters={"parenttype": parent_doctype, "parent": parent_doctype_name},
-				fields=["name", "rate"],
-				as_list=True,
+				fields=["name", "rate", "uom", "conversion_factor", "qty"],
 			)
-		)
+		}
 	result = accounts_controller.update_child_qty_rate(
 		parent_doctype, trans_items, parent_doctype_name, child_docname
 	)
 	if guarded:
 		doc = frappe.get_doc(parent_doctype, parent_doctype_name)
 		if _approval_needed(doc):
-			changed = [
-				item
-				for item in doc.items
-				if item.name not in previous
-				or _below(flt(previous[item.name]), flt(item.rate), item.precision("rate"))
-			]
-			if changed and (lines := _below_reference_items(doc, changed)):
-				_refuse([_("Prix sous la référence pour : {0}.").format("; ".join(lines))])
+			changed = [item for item in doc.items if _row_changed(item, previous.get(item.name))]
+			problems = []
+			if changed and (lines := _below_reference_items(doc, changed, use_sources=False)):
+				problems.append(_("Prix sous la référence pour : {0}.").format("; ".join(lines)))
+			if any(item.name not in previous for item in doc.items) and _has_header_discount(doc):
+				problems.append(_("Articles ajoutés sous une remise globale."))
+			if problems:
+				_refuse(problems)
 	return result
 
 

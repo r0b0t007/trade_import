@@ -80,7 +80,8 @@ class SalesControlsTestCase(IntegrationTestCase):
 			"require_delivery_note_before_invoice": 0,
 			"role_vente_sous_prix_liste": None,
 			"liste_prix_reference": None,
-			"prix_absent_exige_validation": 1,
+			"liste_prix_reference_ttc": 0,
+			"autoriser_vente_sans_prix_reference": 0,
 			"limiter_commerciaux": 0,
 			"role_commercial_limite": None,
 		}
@@ -205,19 +206,127 @@ class TestBelowPriceList(SalesControlsTestCase):
 			# could send them, with the rule's name and a lower rate
 			for rate, refused in ((90, False), (89.99, False), (85, True)):
 				with self.subTest(rate=rate):
-					doc = self.in_memory("Sales Order", rate=rate)
+					doc = self.in_memory("Sales Order", rate=rate, ignore_pricing_rule=0)
 					doc.items[0].pricing_rules = frappe.as_json([rule.name])
 					if refused:
 						with self.assertRaisesRegex(sales_controls.BelowPriceListError, "90"):
 							sales_controls.check_price_list_approval(doc)
 					else:
 						sales_controls.check_price_list_approval(doc)
-			# a rule that no longer applies gives no floor: the list price is the reference
-			frappe.db.set_value("Pricing Rule", rule.name, "disable", 1)
-			doc = self.in_memory("Sales Order", rate=90)
+			# the rule's name on a document that ignores pricing rules proves nothing
+			doc = self.in_memory("Sales Order", rate=90, ignore_pricing_rule=1)
 			doc.items[0].pricing_rules = frappe.as_json([rule.name])
 			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "100"):
 				sales_controls.check_price_list_approval(doc)
+			# a rule that no longer applies gives no floor: the list price is the reference
+			frappe.db.set_value("Pricing Rule", rule.name, "disable", 1)
+			doc = self.in_memory("Sales Order", rate=90, ignore_pricing_rule=0)
+			doc.items[0].pricing_rules = frappe.as_json([rule.name])
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "100"):
+				sales_controls.check_price_list_approval(doc)
+
+	def test_a_forged_pricing_rule_name_is_ignored(self):
+		other_item = frappe.copy_doc(frappe.get_doc("Item", self.item_code))
+		other_item.item_code = other_item.item_name = "_Test SC Autre Article"
+		if not frappe.db.exists("Item", other_item.item_code):
+			other_item.insert(ignore_permissions=True)
+		rule = frappe.get_doc(
+			{
+				"doctype": "Pricing Rule",
+				"title": "_Test SC Promotion Autre Article",
+				"apply_on": "Item Code",
+				"items": [{"item_code": other_item.item_code}],
+				"selling": 1,
+				"company": self.company,
+				"currency": self.currency,
+				"rate_or_discount": "Discount Percentage",
+				"discount_percentage": 50,
+				"valid_from": nowdate(),
+				"priority": 1,
+			}
+		).insert(ignore_permissions=True)
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE), as_user(self.salesperson):
+			doc = self.in_memory("Sales Order", rate=50, ignore_pricing_rule=0)
+			doc.items[0].pricing_rules = frappe.as_json([rule.name])
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "100"):
+				sales_controls.check_price_list_approval(doc)
+
+	def exchange_rate(self, from_currency, to_currency, rate):
+		frappe.get_doc(
+			{
+				"doctype": "Currency Exchange",
+				"date": nowdate(),
+				"from_currency": from_currency,
+				"to_currency": to_currency,
+				"exchange_rate": rate,
+				"for_selling": 1,
+				"for_buying": 1,
+			}
+		).insert(ignore_permissions=True)
+
+	def foreign_currency(self):
+		return "EUR" if self.currency != "EUR" else "USD"
+
+	def test_a_foreign_currency_uses_the_system_rate_not_the_documents(self):
+		foreign = self.foreign_currency()
+		self.exchange_rate(self.currency, foreign, 0.1)
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE), as_user(self.salesperson):
+			# list 100 at 0.1 is 10 in the document's currency, whatever rate the user typed
+			for conversion_rate, rate, refused in ((20, 6, True), (20, 10, False), (10, 9, True)):
+				with self.subTest(conversion_rate=conversion_rate, rate=rate):
+					doc = self.in_memory("Sales Order", rate=rate, currency=foreign)
+					doc.conversion_rate = doc.plc_conversion_rate = conversion_rate
+					if refused:
+						with self.assertRaises(sales_controls.BelowPriceListError):
+							sales_controls.check_price_list_approval(doc)
+					else:
+						sales_controls.check_price_list_approval(doc)
+
+	def test_no_exchange_rate_refuses(self):
+		with (
+			self.settings(role_vente_sous_prix_liste=APPROVER_ROLE),
+			as_user(self.salesperson),
+			patch.object(sales_controls, "get_exchange_rate", return_value=0),
+		):
+			doc = self.in_memory("Sales Order", rate=LIST_RATE, currency=self.foreign_currency())
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "Aucun taux de change"):
+				sales_controls.check_price_list_approval(doc)
+
+	def with_tax(self, doc, rate, included):
+		doc.append(
+			"taxes",
+			{
+				"charge_type": "On Net Total",
+				"account_head": "_Test SC TVA",
+				"description": "TVA",
+				"rate": rate,
+				"included_in_print_rate": included,
+			},
+		)
+		return doc
+
+	def test_ht_and_ttc_are_compared_alike(self):
+		cases = (
+			# list HT 100, rate TTC with 20 % included: 110 TTC is 91.67 HT
+			(0, 110, 1, True),
+			(0, 120, 1, False),
+			# list TTC 100: 110 TTC passes; 80 HT plus 20 % is 96 TTC
+			(1, 110, 1, False),
+			(1, 90, 0, False),
+			(1, 80, 0, True),
+		)
+		for list_ttc, rate, included, refused in cases:
+			with (
+				self.subTest(list_ttc=list_ttc, rate=rate, included=included),
+				self.settings(role_vente_sous_prix_liste=APPROVER_ROLE, liste_prix_reference_ttc=list_ttc),
+				as_user(self.salesperson),
+			):
+				doc = self.with_tax(self.in_memory("Sales Order", rate=rate), 20, included)
+				if refused:
+					with self.assertRaises(sales_controls.BelowPriceListError):
+						sales_controls.check_price_list_approval(doc)
+				else:
+					sales_controls.check_price_list_approval(doc)
 
 	def test_a_credit_note_is_skipped(self):
 		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE):
@@ -266,6 +375,31 @@ class TestBelowPriceList(SalesControlsTestCase):
 				invoice.insert()
 			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "Remise globale"):
 				self.submit_as(self.salesperson, invoice)
+
+	def test_a_header_discount_is_shared_out_and_applied_alike(self):
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE):
+			order = self.draft("Sales Order", LIST_RATE, apply_discount_on="Grand Total", discount_amount=10)
+			order.items[0].qty = 2
+			order.save()
+			order = self.submit_as(self.approver, order)
+
+			def invoice(**fields):
+				with as_user(self.salesperson):
+					doc = make_sales_invoice(order.name)
+					doc.items[0].qty = 1
+					doc.additional_discount_percentage = 0
+					doc.update(fields)
+					return doc.insert()
+
+			# the same amount on the net total is another discount
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "Remise globale"):
+				self.submit_as(self.salesperson, invoice(apply_discount_on="Net Total", discount_amount=5))
+			# the first half takes the whole discount: nothing is left for the second
+			first = invoice(discount_amount=10)
+			self.assertEqual(flt(first.discount_amount), 10)
+			self.assertEqual(self.submit_as(self.salesperson, first).docstatus, 1)
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "Remise globale"):
+				self.submit_as(self.salesperson, invoice(discount_amount=5))
 
 	def test_an_approved_order_does_not_approve_another_customers_invoice(self):
 		other = self.plain_customer(OTHER_CUSTOMER)
@@ -335,10 +469,10 @@ class TestBelowPriceList(SalesControlsTestCase):
 			doc = self.draft("Sales Order", 50)
 			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "aucun prix"):
 				self.submit_as(self.salesperson, doc)
-		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE, prix_absent_exige_validation=0):
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE, autoriser_vente_sans_prix_reference=1):
 			self.assertEqual(self.submit_as(self.salesperson, self.draft("Sales Order", 50)).docstatus, 1)
 
-	def update_items(self, user, doc, rate=None, new_row_rate=None):
+	def update_items(self, user, doc, rate=None, new_row_rate=None, **changes):
 		rows = [
 			{
 				"docname": row.name,
@@ -349,6 +483,7 @@ class TestBelowPriceList(SalesControlsTestCase):
 				"conversion_factor": row.conversion_factor,
 				"description": row.description,
 				"delivery_date": row.get("delivery_date"),
+				**changes,
 			}
 			for row in doc.items
 		]
@@ -364,9 +499,53 @@ class TestBelowPriceList(SalesControlsTestCase):
 					"warehouse": self.warehouse,
 				}
 			)
-		with as_user(user):
-			sales_controls.update_child_qty_rate(doc.doctype, json.dumps(rows, default=str), doc.name)
+		# a refused call rolls back with its request: do the same here
+		frappe.db.savepoint("sc_update_items")
+		try:
+			with as_user(user):
+				sales_controls.update_child_qty_rate(doc.doctype, json.dumps(rows, default=str), doc.name)
+		except Exception:
+			frappe.db.rollback(save_point="sc_update_items")
+			raise
 		return frappe.get_doc(doc.doctype, doc.name)
+
+	def other_uom(self):
+		stock_uom = frappe.db.get_value("Item", self.item_code, "stock_uom")
+		uom = "_Test SC Carton"
+		if not frappe.db.exists("UOM", uom):
+			frappe.get_doc({"doctype": "UOM", "uom_name": uom, "enabled": 1}).insert(ignore_permissions=True)
+		self.assertNotEqual(uom, stock_uom)
+		item = frappe.get_doc("Item", self.item_code)
+		if not any(row.uom == uom for row in item.uoms):
+			item.append("uoms", {"uom": uom, "conversion_factor": 24})
+			item.save(ignore_permissions=True)
+		return uom
+
+	def test_update_items_rechecks_a_uom_change_and_any_decrease(self):
+		uom = self.other_uom()
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE):
+			doc = self.submit_as(self.salesperson, self.draft("Sales Order", LIST_RATE))
+			# the same rate for a carton of 24: the reference is 24 times the unit price
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "400"):
+				self.update_items(self.salesperson, doc, uom=uom, conversion_factor=24)
+			# one cent under the reference passes once; the next cent is checked against the
+			# reference again, not against the previous rate
+			doc = self.update_items(self.salesperson, doc, rate=LIST_RATE - 0.01)
+			self.assertEqual(flt(doc.items[0].rate), LIST_RATE - 0.01)
+			with self.assertRaises(sales_controls.BelowPriceListError):
+				self.update_items(self.salesperson, doc, rate=LIST_RATE - 0.02)
+
+	def test_update_items_rechecks_a_raised_quantity_and_rows_under_a_header_discount(self):
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE):
+			doc = self.submit_as(self.approver, self.draft("Sales Order", 90))
+			with self.assertRaises(sales_controls.BelowPriceListError):
+				self.update_items(self.salesperson, doc, qty=2)
+			self.assertEqual(flt(self.update_items(self.approver, doc, qty=2).items[0].qty), 2)
+			discounted = self.submit_as(
+				self.approver, self.draft("Sales Order", LIST_RATE, additional_discount_percentage=5)
+			)
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "remise globale"):
+				self.update_items(self.salesperson, discounted, new_row_rate=LIST_RATE)
 
 	def test_update_items_cannot_lower_a_submitted_rate_without_the_role(self):
 		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE):
@@ -390,8 +569,8 @@ class TestBelowPriceList(SalesControlsTestCase):
 			updated = self.update_items(self.salesperson, doc, new_row_rate=LIST_RATE)
 			self.assertEqual(len(updated.items), 2)
 
-	def in_memory(self, doctype, rate=50, **fields):
-		doc = self.selling_doc(doctype, rate, **fields)
+	def in_memory(self, doctype, rate=50, ignore_pricing_rule=1, **fields):
+		doc = self.selling_doc(doctype, rate, ignore_pricing_rule=ignore_pricing_rule, **fields)
 		doc.conversion_rate = doc.plc_conversion_rate = 1
 		doc.price_list_currency = self.currency
 		item = doc.items[0]
