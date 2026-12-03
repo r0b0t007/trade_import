@@ -103,7 +103,7 @@
   {
    "default": "0",
    "depends_on": "eval:doc.role_vente_sous_prix_liste",
-   "description": "Cochez si les prix de la liste de référence sont TTC. Le prix d'une ligne est comparé hors taxes à une liste HT et toutes taxes comprises à une liste TTC, d'après les taxes « sur le total net » du document (taxes incluses dans le prix imprimé ou non).",
+   "description": "Cochez si les prix de la liste de référence sont TTC. Le prix d'une ligne est comparé hors taxes à une liste HT et toutes taxes comprises à une liste TTC, d'après les taxes « sur le total net » du document (taxes incluses dans le prix imprimé ou non). Avec une liste TTC, une vente sans taxe (exonérée, export) est comparée hors taxes au prix TTC : elle demande donc toujours la validation.",
    "fieldname": "liste_prix_reference_ttc",
    "fieldtype": "Check",
    "label": "Les prix de la liste de référence incluent la TVA",
@@ -153,7 +153,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-03 18:00:00",
+ "modified": "2026-12-03 20:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Trade Import Settings",

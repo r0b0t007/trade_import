@@ -17,7 +17,9 @@ A. Selling below the reference price needs an approving role. When `role_vente_s
    Price with ERPNext's own lookup (UOM and packing unit, party price, variant template) and
    converted to the document's currency at the system exchange rate of the document's date
    (Currency Exchange, ERPNext's get_exchange_rate for selling), never with the document's own
-   editable conversion rates; without such a rate the document is refused. The document's
+   editable conversion rates; without such a rate the document is refused. When no Currency
+   Exchange record covers the date, ERPNext's get_exchange_rate may call the external provider set
+   in Currency Exchange Settings, from inside before_submit; a failure is logged and refused. The document's
    `price_list_rate` (which the client can send) and its choice of price list prove nothing. A
    document on a cheaper list than the customer's therefore needs approval.
 
@@ -147,6 +149,13 @@ def _to_document_currency(doc, currency: str | None) -> float:
 	try:
 		rate = flt(get_exchange_rate(currency, doc.currency, date, "for_selling"))
 	except Exception:
+		# refused below either way; keep the cause (an unreachable provider, a bad setting...)
+		frappe.log_error(
+			title=_("Taux de change introuvable pour le contrôle des prix"),
+			message=frappe.get_traceback(),
+			reference_doctype=doc.doctype,
+			reference_name=doc.name,
+		)
 		rate = 0.0
 	if rate <= 0:
 		frappe.throw(
@@ -522,6 +531,19 @@ def _row_changed(item, before) -> bool:
 	)
 
 
+def _fixed_discount_spread_thinner(doc, previous: dict) -> bool:
+	"""True when a fixed header discount (an amount, no percentage) now covers fewer goods: a row
+	was deleted or a quantity lowered, so the same amount is a larger share of the total."""
+	if not flt(doc.get("discount_amount")) or flt(doc.get("additional_discount_percentage")):
+		return False
+	current = {item.name: item for item in doc.items}
+	for name, before in previous.items():
+		item = current.get(name)
+		if not item or flt(flt(item.qty) - flt(before.qty), item.precision("qty")) < 0:
+			return True
+	return False
+
+
 @frappe.whitelist()
 def update_child_qty_rate(
 	parent_doctype: str, trans_items: str, parent_doctype_name: str, child_docname: str = "items"
@@ -531,7 +553,8 @@ def update_child_qty_rate(
 	ERPNext saves each changed row, then the document, without a submission: the rows' previous
 	values are gone by the time any document hook runs. They are read here first; once ERPNext has
 	updated the document, every row it added or changed in a way that needs a new approval (see
-	_row_changed) is checked as at submission, and added rows under a header discount need the role.
+	_row_changed) is checked as at submission. Added rows under a header discount, and deleted rows
+	or lowered quantities under a fixed one (the same amount on fewer goods), need the role.
 	A refusal rolls the whole update back with the request.
 	"""
 	guarded = parent_doctype in ("Quotation", "Sales Order") and child_docname == "items"
@@ -557,6 +580,12 @@ def update_child_qty_rate(
 				problems.append(_("Prix sous la référence pour : {0}.").format("; ".join(lines)))
 			if any(item.name not in previous for item in doc.items) and _has_header_discount(doc):
 				problems.append(_("Articles ajoutés sous une remise globale."))
+			if _fixed_discount_spread_thinner(doc, previous):
+				problems.append(
+					_(
+						"Remise globale fixe répartie sur moins d'articles (ligne supprimée ou quantité réduite)."
+					)
+				)
 			if problems:
 				_refuse(problems)
 	return result

@@ -225,11 +225,28 @@ class TestBelowPriceList(SalesControlsTestCase):
 			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "100"):
 				sales_controls.check_price_list_approval(doc)
 
+	def second_item(self):
+		"""Another stock item at the list price (a document may not hold the same item twice)."""
+		code = "_Test SC Autre Article"
+		if not frappe.db.exists("Item", code):
+			item = frappe.copy_doc(frappe.get_doc("Item", self.item_code))
+			item.item_code = item.item_name = code
+			item.uoms = []
+			item.insert(ignore_permissions=True)
+		frappe.db.delete("Item Price", {"item_code": code, "price_list": self.price_list})
+		frappe.get_doc(
+			{
+				"doctype": "Item Price",
+				"item_code": code,
+				"price_list": self.price_list,
+				"uom": frappe.db.get_value("Item", code, "stock_uom"),
+				"price_list_rate": LIST_RATE,
+			}
+		).insert(ignore_permissions=True)
+		return code
+
 	def test_a_forged_pricing_rule_name_is_ignored(self):
-		other_item = frappe.copy_doc(frappe.get_doc("Item", self.item_code))
-		other_item.item_code = other_item.item_name = "_Test SC Autre Article"
-		if not frappe.db.exists("Item", other_item.item_code):
-			other_item.insert(ignore_permissions=True)
+		other_item = frappe.get_doc("Item", self.second_item())
 		rule = frappe.get_doc(
 			{
 				"doctype": "Pricing Rule",
@@ -291,6 +308,17 @@ class TestBelowPriceList(SalesControlsTestCase):
 			doc = self.in_memory("Sales Order", rate=LIST_RATE, currency=self.foreign_currency())
 			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "Aucun taux de change"):
 				sales_controls.check_price_list_approval(doc)
+		# a failing provider is logged, then refused the same way
+		with (
+			self.settings(role_vente_sous_prix_liste=APPROVER_ROLE),
+			as_user(self.salesperson),
+			patch.object(sales_controls, "get_exchange_rate", side_effect=ConnectionError("provider down")),
+			patch.object(frappe, "log_error") as log_error,
+		):
+			doc = self.in_memory("Sales Order", rate=LIST_RATE, currency=self.foreign_currency())
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "Aucun taux de change"):
+				sales_controls.check_price_list_approval(doc)
+		log_error.assert_called_once()
 
 	def with_tax(self, doc, rate, included):
 		doc.append(
@@ -472,7 +500,7 @@ class TestBelowPriceList(SalesControlsTestCase):
 		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE, autoriser_vente_sans_prix_reference=1):
 			self.assertEqual(self.submit_as(self.salesperson, self.draft("Sales Order", 50)).docstatus, 1)
 
-	def update_items(self, user, doc, rate=None, new_row_rate=None, **changes):
+	def update_items(self, user, doc, rate=None, new_row_rate=None, drop_last=False, **changes):
 		rows = [
 			{
 				"docname": row.name,
@@ -487,6 +515,8 @@ class TestBelowPriceList(SalesControlsTestCase):
 			}
 			for row in doc.items
 		]
+		if drop_last:
+			rows.pop()
 		if new_row_rate is not None:
 			rows.append(
 				{
@@ -534,6 +564,33 @@ class TestBelowPriceList(SalesControlsTestCase):
 			self.assertEqual(flt(doc.items[0].rate), LIST_RATE - 0.01)
 			with self.assertRaises(sales_controls.BelowPriceListError):
 				self.update_items(self.salesperson, doc, rate=LIST_RATE - 0.02)
+
+	def test_update_items_cannot_spread_a_fixed_discount_thinner(self):
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE):
+			order = self.draft("Sales Order", LIST_RATE, apply_discount_on="Grand Total", discount_amount=40)
+			order.items[0].qty = 2
+			order.append(
+				"items",
+				{"item_code": self.second_item(), "qty": 1, "rate": LIST_RATE, "warehouse": self.warehouse},
+			)
+			order.save()
+			order = self.submit_as(self.approver, order)
+			# 40 off 300; the same 40 on fewer goods is a larger discount
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "moins d'articles"):
+				self.update_items(self.salesperson, order, drop_last=True)
+			with self.assertRaisesRegex(sales_controls.BelowPriceListError, "moins d'articles"):
+				self.update_items(self.salesperson, order, qty=1)
+			# raising a quantity spreads it wider: allowed
+			self.assertEqual(flt(self.update_items(self.salesperson, order, qty=3).items[0].qty), 3)
+			# a percentage scales with the goods: deleting a row keeps the same share
+			percent = self.draft("Sales Order", LIST_RATE, additional_discount_percentage=5)
+			percent.append(
+				"items",
+				{"item_code": self.second_item(), "qty": 1, "rate": LIST_RATE, "warehouse": self.warehouse},
+			)
+			percent.save()
+			percent = self.submit_as(self.approver, percent)
+			self.assertEqual(len(self.update_items(self.salesperson, percent, drop_last=True).items), 1)
 
 	def test_update_items_rechecks_a_raised_quantity_and_rows_under_a_header_discount(self):
 		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE):
