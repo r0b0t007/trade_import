@@ -6,7 +6,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import flt, nowdate
 
 from trade_import import foreign_payables
-from trade_import.tests.test_stock_comptable import _ensure_test_master_data
+from trade_import.tests.utils import _ensure_test_master_data
 
 CURRENCY = "CHF"
 OTHER_CURRENCY = "EUR"

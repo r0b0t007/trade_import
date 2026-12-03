@@ -6,7 +6,7 @@ from frappe.utils import add_days, flt, nowdate
 
 from trade_import import foreign_payables
 from trade_import.dossier import api, lines, receipts, rules
-from trade_import.tests.test_stock_comptable import _ensure_test_master_data
+from trade_import.tests.utils import _ensure_test_master_data
 
 SAVEPOINT = "test_dossier_flow"
 LINKED = ("Purchase Order", "Purchase Order Item", "Purchase Receipt", "Purchase Invoice")

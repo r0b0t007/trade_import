@@ -349,25 +349,27 @@ GUARDED_METHODS = {
 
 
 def overridden_elsewhere() -> dict[str, str]:
-	"""Guarded methods whose effective override is not this module's, with the one that wins."""
+	"""Methods trade_import overrides (these guards, and the sales controls' « Mise à jour des
+	articles ») whose effective override is another app's, with the one that wins."""
+	ours = frappe.get_hooks("override_whitelisted_methods", {}, app_name="trade_import")
 	return {
 		method: resolved
-		for method, ours in GUARDED_METHODS.items()
-		if (resolved := frappe.override_whitelisted_method(method)) != ours
+		for method, functions in ours.items()
+		if (resolved := frappe.override_whitelisted_method(method)) != functions[-1]
 	}
 
 
 def warn_if_overridden_elsewhere() -> None:
-	"""after_migrate: another app installed after this one overrides a guarded method, so its
-	function runs instead of the guard."""
+	"""after_migrate: another app installed after this one overrides a method trade_import
+	overrides, so its function runs instead of trade_import's check."""
 	if not (overrides := overridden_elsewhere()):
 		return
 	message = _(
-		"Une autre application remplace ces méthodes après trade_import : la confidentialité des "
-		"coûts ne s'y applique plus. {0}"
+		"Une autre application remplace ces méthodes après trade_import : les contrôles de "
+		"trade_import ne s'y appliquent plus. {0}"
 	).format("; ".join(f"{method} → {resolved}" for method, resolved in overrides.items()))
 	print(message)
-	frappe.log_error(title=_("Confidentialité des coûts contournée"), message=message)
+	frappe.log_error(title=_("Contrôles de trade_import contournés"), message=message)
 
 
 # Payment Entries
