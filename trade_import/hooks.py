@@ -198,7 +198,9 @@ fixtures = [
 # -----------
 # Permissions evaluated in scripted ways
 
-# Cost confidentiality: these only deny, on top of Frappe's and ERPNext's own rules.
+# These only deny, on top of Frappe's and ERPNext's own rules. One dict each: a second assignment
+# would silently replace the first. Two modules on one DocType: a list of both functions.
+# Cost confidentiality (Payment Entry: only with masquer_paiements_fournisseurs on).
 permission_query_conditions = {
 	"Number Card": "trade_import.cost_confidentiality.number_card_query_conditions",
 	"Payment Entry": "trade_import.cost_confidentiality.payment_entry_query_conditions",
@@ -326,10 +328,16 @@ doc_events = {
 # Overriding Methods
 # ------------------------------
 #
-# The desk computes a Number Card from the card it sends, not the saved one: check it first.
+# Cost confidentiality: the desk computes Number Cards, Dashboard Charts and Report Builder
+# aggregates from what it sends; check the aggregated field's permlevel first, then hand over to
+# Frappe. Keep in step with trade_import.cost_confidentiality.GUARDED_METHODS (tested).
 override_whitelisted_methods = {
 	"frappe.desk.doctype.number_card.number_card.get_result": "trade_import.cost_confidentiality.get_number_card_result",
 	"frappe.desk.doctype.number_card.number_card.get_percentage_difference": "trade_import.cost_confidentiality.get_number_card_percentage_difference",
+	"frappe.desk.doctype.dashboard_chart.dashboard_chart.get": "trade_import.cost_confidentiality.get_dashboard_chart",
+	"frappe.desk.reportview.get": "trade_import.cost_confidentiality.report_view_get",
+	"frappe.desk.reportview.get_list": "trade_import.cost_confidentiality.report_view_get_list",
+	"frappe.desk.reportview.export_query": "trade_import.cost_confidentiality.report_view_export_query",
 }
 #
 # each overriding function accepts a `data` argument;
@@ -342,6 +350,9 @@ override_whitelisted_methods = {
 # exempt linked doctypes from being automatically cancelled
 #
 # auto_cancel_exempted_doctypes = ["Auto Repeat"]
+
+# Warn when another app's override of a guarded method takes precedence over trade_import's.
+after_migrate = ["trade_import.cost_confidentiality.warn_if_overridden_elsewhere"]
 
 # Ignore links to specified DocTypes when deleting documents
 # -----------------------------------------------------------

@@ -12,7 +12,9 @@
   "taux_marge_defaut",
   "liste_prix_vente_defaut",
   "supplier_payables_section",
-  "supplier_currencies"
+  "supplier_currencies",
+  "confidentialite_section",
+  "masquer_paiements_fournisseurs"
  ],
  "fields": [
   {
@@ -67,11 +69,25 @@
    "label": "Devises des fournisseurs étrangers",
    "options": "Trade Import Supplier Currency",
    "permlevel": 1
+  },
+  {
+   "fieldname": "confidentialite_section",
+   "fieldtype": "Section Break",
+   "label": "Confidentialité des coûts",
+   "permlevel": 1
+  },
+  {
+   "default": "0",
+   "description": "Les utilisateurs qui ne peuvent pas lire les fournisseurs ne voient pas les écritures de paiement (Payment Entry) dont le type de tiers est Fournisseur. Ne couvre que les écritures de paiement : les écritures comptables, les écritures de journal, le registre des paiements et les rapports (balance fournisseurs, grand livre) restent à restreindre par rôle.",
+   "fieldname": "masquer_paiements_fournisseurs",
+   "fieldtype": "Check",
+   "label": "Masquer les paiements fournisseurs aux utilisateurs sans accès fournisseurs",
+   "permlevel": 1
   }
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-11-29 17:27:00",
+ "modified": "2026-12-03 12:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Trade Import Settings",
