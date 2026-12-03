@@ -35,3 +35,10 @@ def as_user(email: str):
 		yield
 	finally:
 		frappe.set_user(previous)
+
+
+def clear_request_cache() -> None:
+	"""Drop what `@request_cache` functions kept. A test run is one long request, so their results
+	would otherwise outlive the data a test changes."""
+	if (cache := getattr(frappe.local, "request_cache", None)) is not None:
+		cache.clear()
