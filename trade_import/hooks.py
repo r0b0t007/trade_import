@@ -198,13 +198,21 @@ fixtures = [
 # -----------
 # Permissions evaluated in scripted ways
 
-# permission_query_conditions = {
-# 	"Event": "frappe.desk.doctype.event.event.get_permission_query_conditions",
-# }
-#
-# has_permission = {
-# 	"Event": "frappe.desk.doctype.event.event.has_permission",
-# }
+# Sales controls (Trade Import Settings, section Ventes): these only deny, on top of Frappe's and
+# ERPNext's own rules, and return nothing while the setting is off.
+permission_query_conditions = {
+	"Customer": "trade_import.sales_controls.customer_query_conditions",
+	"Quotation": "trade_import.sales_controls.quotation_query_conditions",
+	"Sales Order": "trade_import.sales_controls.sales_order_query_conditions",
+	"Sales Invoice": "trade_import.sales_controls.sales_invoice_query_conditions",
+}
+
+has_permission = {
+	"Customer": "trade_import.sales_controls.customer_has_permission",
+	"Quotation": "trade_import.sales_controls.quotation_has_permission",
+	"Sales Order": "trade_import.sales_controls.customer_document_has_permission",
+	"Sales Invoice": "trade_import.sales_controls.customer_document_has_permission",
+}
 
 # Document Events
 # ---------------
@@ -221,6 +229,7 @@ doc_events = {
 		"validate": "trade_import.stock_comptable.validate_sales_invoice",
 		"on_submit": "trade_import.stock_comptable.on_submit_sales_invoice",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_sales_invoice",
+		"before_submit": "trade_import.sales_controls.check_price_list_approval",
 	},
 	"Delivery Note": {
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
@@ -283,6 +292,13 @@ doc_events = {
 	"Stock Reconciliation": {
 		"on_submit": "trade_import.stock_comptable.on_submit_stock_reconciliation",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_stock_voucher",
+	},
+	# Selling below the price list: only the role set in Trade Import Settings submits.
+	"Quotation": {
+		"before_submit": "trade_import.sales_controls.check_price_list_approval",
+	},
+	"Sales Order": {
+		"before_submit": "trade_import.sales_controls.check_price_list_approval",
 	},
 }
 

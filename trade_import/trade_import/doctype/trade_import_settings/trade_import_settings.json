@@ -12,7 +12,11 @@
   "taux_marge_defaut",
   "liste_prix_vente_defaut",
   "supplier_payables_section",
-  "supplier_currencies"
+  "supplier_currencies",
+  "sales_section",
+  "role_vente_sous_prix_liste",
+  "limiter_commerciaux",
+  "role_commercial_limite"
  ],
  "fields": [
   {
@@ -67,11 +71,43 @@
    "label": "Devises des fournisseurs étrangers",
    "options": "Trade Import Supplier Currency",
    "permlevel": 1
+  },
+  {
+   "fieldname": "sales_section",
+   "fieldtype": "Section Break",
+   "label": "Ventes",
+   "permlevel": 1
+  },
+  {
+   "description": "Une vente sous le prix de la liste, ou avec une remise globale, ne peut être validée que par un utilisateur ayant ce rôle. Le brouillon reste enregistrable. Vide : contrôle désactivé.",
+   "fieldname": "role_vente_sous_prix_liste",
+   "fieldtype": "Link",
+   "label": "Rôle qui valide une vente sous le prix de la liste",
+   "options": "Role",
+   "permlevel": 1
+  },
+  {
+   "default": "0",
+   "description": "Les utilisateurs du rôle ci-dessous ne voient que les clients dont l'équipe commerciale contient leur commercial (Commercial lié à leur Employé), et les devis, commandes et factures de ces clients ou qu'ils ont créés.",
+   "fieldname": "limiter_commerciaux",
+   "fieldtype": "Check",
+   "label": "Limiter les commerciaux à leurs clients",
+   "permlevel": 1
+  },
+  {
+   "depends_on": "eval:doc.limiter_commerciaux",
+   "description": "Rôle des commerciaux soumis à la limite. Le Gestionnaire système n'est jamais limité.",
+   "fieldname": "role_commercial_limite",
+   "fieldtype": "Link",
+   "label": "Rôle limité à ses clients",
+   "mandatory_depends_on": "eval:doc.limiter_commerciaux",
+   "options": "Role",
+   "permlevel": 1
   }
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-11-29 17:27:00",
+ "modified": "2026-12-03 10:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Trade Import Settings",
