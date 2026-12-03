@@ -13,6 +13,13 @@
   "liste_prix_vente_defaut",
   "supplier_payables_section",
   "supplier_currencies",
+  "sales_section",
+  "role_vente_sous_prix_liste",
+  "liste_prix_reference",
+  "liste_prix_reference_ttc",
+  "autoriser_vente_sans_prix_reference",
+  "limiter_commerciaux",
+  "role_commercial_limite",
   "confidentialite_section",
   "masquer_paiements_fournisseurs"
  ],
@@ -71,6 +78,65 @@
    "permlevel": 1
   },
   {
+   "fieldname": "sales_section",
+   "fieldtype": "Section Break",
+   "label": "Ventes",
+   "permlevel": 1
+  },
+  {
+   "description": "Un devis, une commande, une facture ou un ticket de caisse (POS) avec un article vendu sous son prix de référence de plus d'une unité de la dernière décimale du prix (0,01 pour 2 décimales), ou avec une remise globale, ne peut être validé que par un utilisateur ayant ce rôle. Le brouillon reste enregistrable. La mise à jour des articles d'un devis ou d'une commande validés demande aussi ce rôle pour baisser un prix (même d'un centime), changer d'unité, augmenter une quantité ou ajouter un article sous une remise globale. Le Gestionnaire système n'en est pas dispensé. Les bons de livraison, les retours et les factures consolidées du POS ne sont pas contrôlés. Vide : contrôle désactivé.",
+   "fieldname": "role_vente_sous_prix_liste",
+   "fieldtype": "Link",
+   "label": "Rôle qui valide une vente sous le prix de la liste",
+   "options": "Role",
+   "permlevel": 1
+  },
+  {
+   "depends_on": "eval:doc.role_vente_sous_prix_liste",
+   "description": "Le prix de référence d'un article est son prix sur cette liste, quelle que soit la liste choisie sur le document. Vide : la liste par défaut du client (ou de son groupe), sinon celle des paramètres de vente, sinon celle du document. Choisir une liste moins chère que celle du client demande donc la validation. Les prix d'une autre devise sont convertis au taux de change du système à la date du document ; sans taux, la validation est refusée.",
+   "fieldname": "liste_prix_reference",
+   "fieldtype": "Link",
+   "label": "Liste de prix de référence",
+   "options": "Price List",
+   "permlevel": 1
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.role_vente_sous_prix_liste",
+   "description": "Cochez si les prix de la liste de référence sont TTC. Le prix d'une ligne est comparé hors taxes à une liste HT et toutes taxes comprises à une liste TTC, d'après les taxes « sur le total net » du document (taxes incluses dans le prix imprimé ou non). Avec une liste TTC, une vente sans taxe (exonérée, export) est comparée hors taxes au prix TTC : elle demande donc toujours la validation.",
+   "fieldname": "liste_prix_reference_ttc",
+   "fieldtype": "Check",
+   "label": "Les prix de la liste de référence incluent la TVA",
+   "permlevel": 1
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.role_vente_sous_prix_liste",
+   "description": "Non coché : un article sans prix sur la liste de référence ne peut être vendu qu'avec la validation du rôle ci-dessus (sauf article gratuit d'une règle de prix).",
+   "fieldname": "autoriser_vente_sans_prix_reference",
+   "fieldtype": "Check",
+   "label": "Autoriser la vente sans prix de référence",
+   "permlevel": 1
+  },
+  {
+   "default": "0",
+   "description": "Les utilisateurs du rôle ci-dessous ne voient que les clients dont l'équipe commerciale contient leur commercial (Commercial lié à leur Employé), et les devis, commandes, bons de livraison, factures, tickets de caisse, paiements clients, contacts et adresses de ces clients ou qu'ils ont créés. Un client qu'ils créent reçoit leur commercial. Les rapports (balance clients, analyses et registre des ventes) ne sont pas filtrés : limitez-les par rôle.",
+   "fieldname": "limiter_commerciaux",
+   "fieldtype": "Check",
+   "label": "Limiter les commerciaux à leurs clients",
+   "permlevel": 1
+  },
+  {
+   "depends_on": "eval:doc.limiter_commerciaux",
+   "description": "Rôle des commerciaux soumis à la limite. Le Gestionnaire système n'est jamais limité (mais n'est pas dispensé de la validation des prix).",
+   "fieldname": "role_commercial_limite",
+   "fieldtype": "Link",
+   "label": "Rôle limité à ses clients",
+   "mandatory_depends_on": "eval:doc.limiter_commerciaux",
+   "options": "Role",
+   "permlevel": 1
+  },
+  {
    "fieldname": "confidentialite_section",
    "fieldtype": "Section Break",
    "label": "Confidentialité des coûts",
@@ -87,7 +153,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-03 12:00:00",
+ "modified": "2026-12-03 20:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Trade Import Settings",

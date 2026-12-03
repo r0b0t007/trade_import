@@ -198,17 +198,41 @@ fixtures = [
 # -----------
 # Permissions evaluated in scripted ways
 
-# These only deny, on top of Frappe's and ERPNext's own rules. One dict each: a second assignment
-# would silently replace the first. Two modules on one DocType: a list of both functions.
-# Cost confidentiality (Payment Entry: only with masquer_paiements_fournisseurs on).
+# These only deny, on top of Frappe's and ERPNext's own rules, and return nothing while their
+# setting is off. One dict each: a second assignment would silently replace the first. Two modules
+# on one DocType: a list of both functions.
+# - trade_import.cost_confidentiality (Payment Entry: only with masquer_paiements_fournisseurs on)
+# - trade_import.sales_controls (Trade Import Settings, section Ventes)
 permission_query_conditions = {
 	"Number Card": "trade_import.cost_confidentiality.number_card_query_conditions",
-	"Payment Entry": "trade_import.cost_confidentiality.payment_entry_query_conditions",
+	"Payment Entry": [
+		"trade_import.cost_confidentiality.payment_entry_query_conditions",
+		"trade_import.sales_controls.payment_entry_query_conditions",
+	],
+	"Customer": "trade_import.sales_controls.customer_query_conditions",
+	"Quotation": "trade_import.sales_controls.quotation_query_conditions",
+	"Sales Order": "trade_import.sales_controls.sales_order_query_conditions",
+	"Sales Invoice": "trade_import.sales_controls.sales_invoice_query_conditions",
+	"Delivery Note": "trade_import.sales_controls.delivery_note_query_conditions",
+	"POS Invoice": "trade_import.sales_controls.pos_invoice_query_conditions",
+	"Contact": "trade_import.sales_controls.contact_query_conditions",
+	"Address": "trade_import.sales_controls.address_query_conditions",
 }
 
 has_permission = {
 	"Number Card": "trade_import.cost_confidentiality.number_card_has_permission",
-	"Payment Entry": "trade_import.cost_confidentiality.payment_entry_has_permission",
+	"Payment Entry": [
+		"trade_import.cost_confidentiality.payment_entry_has_permission",
+		"trade_import.sales_controls.has_permission",
+	],
+	"Customer": "trade_import.sales_controls.has_permission",
+	"Quotation": "trade_import.sales_controls.has_permission",
+	"Sales Order": "trade_import.sales_controls.has_permission",
+	"Sales Invoice": "trade_import.sales_controls.has_permission",
+	"Delivery Note": "trade_import.sales_controls.has_permission",
+	"POS Invoice": "trade_import.sales_controls.has_permission",
+	"Contact": "trade_import.sales_controls.has_permission",
+	"Address": "trade_import.sales_controls.has_permission",
 }
 
 # Document Events
@@ -219,6 +243,9 @@ doc_events = {
 	"Supplier": {
 		"before_validate": "trade_import.foreign_payables.attach_party_account",
 	},
+	"Customer": {
+		"before_insert": "trade_import.sales_controls.add_sales_person_to_new_customer",
+	},
 	"Company": {
 		"on_update": "trade_import.foreign_payables.company_on_update",
 	},
@@ -226,6 +253,7 @@ doc_events = {
 		"validate": "trade_import.stock_comptable.validate_sales_invoice",
 		"on_submit": "trade_import.stock_comptable.on_submit_sales_invoice",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_sales_invoice",
+		"before_submit": "trade_import.sales_controls.check_price_list_approval",
 	},
 	"Delivery Note": {
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
@@ -289,6 +317,16 @@ doc_events = {
 		"on_submit": "trade_import.stock_comptable.on_submit_stock_reconciliation",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_stock_voucher",
 	},
+	# Selling below the price list: only the role set in Trade Import Settings submits.
+	"Quotation": {
+		"before_submit": "trade_import.sales_controls.check_price_list_approval",
+	},
+	"Sales Order": {
+		"before_submit": "trade_import.sales_controls.check_price_list_approval",
+	},
+	"POS Invoice": {
+		"before_submit": "trade_import.sales_controls.check_price_list_approval",
+	},
 }
 
 # Scheduled Tasks
@@ -330,7 +368,8 @@ doc_events = {
 #
 # Cost confidentiality: the desk computes Number Cards, Dashboard Charts and Report Builder
 # aggregates from what it sends; check the aggregated field's permlevel first, then hand over to
-# Frappe. Keep in step with trade_import.cost_confidentiality.GUARDED_METHODS (tested).
+# Frappe. Keep in step with trade_import.cost_confidentiality.GUARDED_METHODS (tested). after_migrate
+# warns when another app's override of any method below wins.
 override_whitelisted_methods = {
 	"frappe.desk.doctype.number_card.number_card.get_result": "trade_import.cost_confidentiality.get_number_card_result",
 	"frappe.desk.doctype.number_card.number_card.get_percentage_difference": "trade_import.cost_confidentiality.get_number_card_percentage_difference",
@@ -338,6 +377,9 @@ override_whitelisted_methods = {
 	"frappe.desk.reportview.get": "trade_import.cost_confidentiality.report_view_get",
 	"frappe.desk.reportview.get_list": "trade_import.cost_confidentiality.report_view_get_list",
 	"frappe.desk.reportview.export_query": "trade_import.cost_confidentiality.report_view_export_query",
+	# Sales controls: « Mise à jour des articles » lowers rates on a submitted Quotation or Sales
+	# Order without a submission; re-check the changed rows.
+	"erpnext.controllers.accounts_controller.update_child_qty_rate": "trade_import.sales_controls.update_child_qty_rate",
 }
 #
 # each overriding function accepts a `data` argument;

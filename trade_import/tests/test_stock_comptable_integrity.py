@@ -7,7 +7,8 @@ from frappe.utils import flt, nowdate, nowtime
 from trade_import import stock_comptable
 from trade_import.patches import add_unique_stock_comptable_bin as unique_bin_patch
 from trade_import.stock_comptable import get_stock_comptable_qty
-from trade_import.tests.test_stock_comptable import _ensure_test_master_data, _get_real_stock_qty
+from trade_import.tests.test_stock_comptable import _get_real_stock_qty
+from trade_import.tests.utils import _ensure_test_master_data
 from trade_import.trade_import.doctype.trade_import_settings.trade_import_settings import (
 	TradeImportSettings,
 )

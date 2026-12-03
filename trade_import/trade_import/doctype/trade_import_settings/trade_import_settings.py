@@ -8,7 +8,7 @@ class TradeImportSettings(Document):
 	"""Single settings DocType controlling white-label Trade Import options."""
 
 	def validate(self):
-		"""Drop duplicate currency rows; refuse a disabled currency, a negative markup or a default list that cannot take prices."""
+		"""Drop duplicate currency rows; refuse a disabled currency, a negative markup, a default list that cannot take prices, and unusable sales control settings."""
 		currencies = []
 		for row in self.supplier_currencies:
 			if not row.currency or row.currency in currencies:
@@ -26,6 +26,29 @@ class TradeImportSettings(Document):
 			problem = price_list_problem(self.liste_prix_vente_defaut, None)
 			if problem:
 				frappe.throw(problem)
+		self._validate_sales_controls()
+
+	def _validate_sales_controls(self):
+		"""Refuse a role every user has (an approval or a limit given to everyone means nothing) and
+		a reference list that is not an enabled selling list."""
+		from frappe.permissions import AUTOMATIC_ROLES
+
+		for fieldname in ("role_vente_sous_prix_liste", "role_commercial_limite"):
+			role = self.get(fieldname)
+			if role and role in AUTOMATIC_ROLES:
+				frappe.throw(
+					_(
+						"{0} : le rôle {1} est attribué automatiquement à tous les utilisateurs, choisissez-en un autre."
+					).format(_(self.meta.get_label(fieldname)), _(role))
+				)
+		if reference := self.get("liste_prix_reference"):
+			selling, enabled = frappe.db.get_value("Price List", reference, ["selling", "enabled"]) or (0, 0)
+			if not (selling and enabled):
+				frappe.throw(
+					_("La liste de prix de référence {0} doit être une liste de vente active.").format(
+						reference
+					)
+				)
 
 	def on_update(self):
 		"""Create the payable accounts of any newly listed currency, for every existing company.
