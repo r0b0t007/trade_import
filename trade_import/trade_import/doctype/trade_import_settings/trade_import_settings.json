@@ -20,6 +20,9 @@
   "autoriser_vente_sans_prix_reference",
   "limiter_commerciaux",
   "role_commercial_limite",
+  "prix_client_date_fin_obligatoire",
+  "duree_max_prix_client",
+  "role_prix_standard",
   "confidentialite_section",
   "masquer_paiements_fournisseurs"
  ],
@@ -84,7 +87,7 @@
    "permlevel": 1
   },
   {
-   "description": "Un devis, une commande, une facture ou un ticket de caisse (POS) avec un article vendu sous son prix de référence de plus d'une unité de la dernière décimale du prix (0,01 pour 2 décimales), ou avec une remise globale, ne peut être validé que par un utilisateur ayant ce rôle. Le brouillon reste enregistrable. La mise à jour des articles d'un devis ou d'une commande validés demande aussi ce rôle pour baisser un prix (même d'un centime), changer d'unité, augmenter une quantité ou ajouter un article sous une remise globale. Le Gestionnaire système n'en est pas dispensé. Les bons de livraison, les retours et les factures consolidées du POS ne sont pas contrôlés. Vide : contrôle désactivé.",
+   "description": "Un devis, une commande, une facture ou un ticket de caisse (POS) avec un article vendu sous son prix de référence de plus d'une unité de la dernière décimale du prix (0,01 pour 2 décimales), ou avec une remise globale, ne peut être validé que par un utilisateur ayant ce rôle. Le brouillon reste enregistrable. La mise à jour des articles d'un devis ou d'une commande validés demande aussi ce rôle pour baisser un prix (même d'un centime), changer d'unité, augmenter une quantité ou ajouter un article sous une remise globale. Le Gestionnaire système n'en est pas dispensé. Les bons de livraison, les retours et les factures consolidées du POS ne sont pas contrôlés. Un prix client (prix d'article réservé à un client) sert de prix de référence : sous le prix standard, seul ce rôle le crée ou le modifie. Vide : contrôle désactivé.",
    "fieldname": "role_vente_sous_prix_liste",
    "fieldtype": "Link",
    "label": "Rôle qui valide une vente sous le prix de la liste",
@@ -137,6 +140,31 @@
    "permlevel": 1
   },
   {
+   "default": "0",
+   "description": "Un prix d'article de vente réservé à un client (champ Client du prix d'article) ne peut être enregistré qu'avec une date de fin (« Valable jusqu'au »). Après cette date, le client retrouve le prix standard de la liste.",
+   "fieldname": "prix_client_date_fin_obligatoire",
+   "fieldtype": "Check",
+   "label": "Date de fin obligatoire sur les prix client",
+   "permlevel": 1
+  },
+  {
+   "default": "0",
+   "description": "Un prix client dure au plus ce nombre de mois, de sa date de début (aujourd'hui sans date de début) à sa date de fin. Vérifié à la création du prix et quand son prix, ses dates, son unité, son article, sa liste ou son client changent. 0 : pas de limite.",
+   "fieldname": "duree_max_prix_client",
+   "fieldtype": "Int",
+   "label": "Durée maximale d'un prix client (mois)",
+   "non_negative": 1,
+   "permlevel": 1
+  },
+  {
+   "description": "Seuls les utilisateurs de ce rôle (et l'Administrateur) créent, modifient ou suppriment un prix d'article de vente sans client, c'est-à-dire un prix standard. Les autres utilisateurs autorisés sur les prix d'article ne gèrent que les prix client. « Insérer automatiquement le prix de l'article s'il manque » (paramètres de stock) est alors désactivé : il créerait des prix standard depuis les documents de vente. Vide : contrôle désactivé.",
+   "fieldname": "role_prix_standard",
+   "fieldtype": "Link",
+   "label": "Rôle qui gère les prix standard",
+   "options": "Role",
+   "permlevel": 1
+  },
+  {
    "fieldname": "confidentialite_section",
    "fieldtype": "Section Break",
    "label": "Confidentialité des coûts",
@@ -144,16 +172,16 @@
   },
   {
    "default": "0",
-   "description": "Les utilisateurs qui ne peuvent pas lire les fournisseurs ne voient pas les écritures de paiement (Payment Entry) dont le type de tiers est Fournisseur. Ne couvre que les écritures de paiement : les écritures comptables, les écritures de journal, le registre des paiements et les rapports (balance fournisseurs, grand livre) restent à restreindre par rôle.",
+   "description": "Les utilisateurs qui ne peuvent pas lire les fournisseurs ne voient pas les écritures de paiement (Payment Entry) dont le type de tiers est Fournisseur, ni les prix d'article des listes d'achat, qu'ils ne peuvent pas non plus créer ou modifier. Ne couvre que les écritures de paiement : les écritures comptables, les écritures de journal, le registre des paiements et les rapports (balance fournisseurs, grand livre) restent à restreindre par rôle.",
    "fieldname": "masquer_paiements_fournisseurs",
    "fieldtype": "Check",
-   "label": "Masquer les paiements fournisseurs aux utilisateurs sans accès fournisseurs",
+   "label": "Masquer les paiements et les prix d'achat aux utilisateurs sans accès fournisseurs",
    "permlevel": 1
   }
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-03 20:00:00",
+ "modified": "2026-12-11 20:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Trade Import Settings",
