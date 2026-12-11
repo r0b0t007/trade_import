@@ -915,6 +915,14 @@ class PriceTestCase(PricingTestCase):
 	def setUp(self):
 		super().setUp()
 		self.addCleanup(frappe.clear_document_cache, "Trade Import Settings", "Trade Import Settings")
+		# the client price rules (client_prices) of a tenant site are tested on their own
+		for field, value in (
+			("role_prix_standard", None),
+			("prix_client_date_fin_obligatoire", 0),
+			("duree_max_prix_client", 0),
+			("role_vente_sous_prix_liste", None),
+		):
+			self.set_single("Trade Import Settings", field, value)
 
 	def price_list(self, name="_Test DI Vente", currency=None, selling=1, buying=0):
 		if not frappe.db.exists("Price List", name):

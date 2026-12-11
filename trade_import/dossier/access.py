@@ -37,7 +37,19 @@ def require_finalise() -> None:
 
 
 def require_price_update() -> None:
-	"""Updating prices: an import manager, or a user who may create and change Item Price."""
+	"""Updating prices: an import manager, or a user who may create and change Item Price; either
+	way a user who may manage standard prices (`role_prix_standard`, client_prices), since the
+	Dossier writes the list's standard prices."""
+	from trade_import.client_prices import may_manage_standard_prices
+
+	if not may_manage_standard_prices():
+		frappe.throw(
+			_("Seul le rôle {0} met à jour les prix standard de la liste de prix.").format(
+				_(frappe.get_cached_doc("Trade Import Settings").role_prix_standard)
+			),
+			frappe.PermissionError,
+			title=_("Action non autorisée"),
+		)
 	if is_import_manager() or (
 		frappe.has_permission("Item Price", "create") and frappe.has_permission("Item Price", "write")
 	):

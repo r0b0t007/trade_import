@@ -21,7 +21,10 @@ A. Selling below the reference price needs an approving role. When `role_vente_s
    Exchange record covers the date, ERPNext's get_exchange_rate may call the external provider set
    in Currency Exchange Settings, from inside before_submit; a failure is logged and refused. The document's
    `price_list_rate` (which the client can send) and its choice of price list prove nothing. A
-   document on a cheaper list than the customer's therefore needs approval.
+   document on a cheaper list than the customer's therefore needs approval. The customer's own
+   price (a client price, trade_import.client_prices) is the reference while it is valid; on a
+   document dated before today, a client price that has ended or gone up since gives way to the
+   higher of the customer's price then and today.
 
    Taxes: ERPNext has no HT/TTC flag on a price list. `liste_prix_reference_ttc` says the
    reference prices include VAT. A row's rate includes VAT when the document has taxes "included in
@@ -63,7 +66,8 @@ A. Selling below the reference price needs an approving role. When `role_vente_s
 B. Salespeople limited to their own customers. When `limiter_commerciaux` is on, a user with
    `role_commercial_limite` sees only the customers whose sales team holds one of their sales
    persons, and only the quotations, orders, delivery notes, invoices, POS invoices, customer
-   payment entries, contacts and addresses of those customers, or that they created. A customer
+   payment entries, contacts and addresses of those customers, or that they created, and only the
+   client prices (Item Price with a customer) of those customers or that they created. A customer
    created by such a user (quick entry, or from a lead's quotation) gets their sales person in its
    sales team. System Manager is exempt from this restriction (not from A). Script reports
    (Accounts Receivable, Sales Analytics, Sales Register...) do not go through these rules:
@@ -169,24 +173,45 @@ def _to_document_currency(doc, currency: str | None) -> float:
 	return rate
 
 
-def _reference_rate(doc, item, price_list: str | None) -> float:
-	"""The item's price on `price_list`, in the row's UOM and the document's currency; 0 if none."""
-	if not price_list:
-		return 0.0
+def list_price(doc, item, price_list: str, customer: str | None, date=None) -> float | None:
+	"""The item's price on `price_list` in the row's UOM and the list's currency, at `date` (the
+	document's by default); None if none.
+
+	ERPNext's own lookup: dates, UOM and packing unit, variant template. With a `customer`, that
+	customer's price comes first; without one, only the prices with no customer (the standard ones).
+	"""
 	ctx = frappe._dict(
 		price_list=price_list,
-		customer=_document_customer(doc),
+		customer=customer,
 		uom=item.get("uom"),
 		stock_uom=item.get("stock_uom"),
 		conversion_factor=flt(item.get("conversion_factor")) or 1.0,
 		qty=item.get("qty"),
-		transaction_date=_document_date(doc),
+		transaction_date=date or _document_date(doc),
 		batch_no=item.get("batch_no"),
 		price_list_uom_dependant=frappe.get_cached_value("Price List", price_list, "price_not_uom_dependent"),
 	)
 	rate = get_price_list_rate_for(ctx, item.item_code)
 	if rate is None and (template := frappe.get_cached_value("Item", item.item_code, "variant_of")):
 		rate = get_price_list_rate_for(ctx, template)
+	return rate
+
+
+def _reference_rate(doc, item, price_list: str | None) -> float:
+	"""The item's price on `price_list`, in the row's UOM and the document's currency; 0 if none."""
+	if not price_list:
+		return 0.0
+	customer = _document_customer(doc)
+	rate = list_price(doc, item, price_list, customer)
+	if (
+		customer
+		and getdate(_document_date(doc)) < getdate(nowdate())
+		and flt(rate) != flt(list_price(doc, item, price_list, None))
+	):
+		# A client price set the reference at the document's date. One that has ended (or gone up)
+		# since approves nothing on a document dated back inside it: the higher of the client's
+		# price then and now (the standard one when the client has none today).
+		rate = max(flt(rate), flt(list_price(doc, item, price_list, customer, date=nowdate())))
 	currency = frappe.get_cached_value("Price List", price_list, "currency")
 	return flt(rate) * _to_document_currency(doc, currency)
 
@@ -669,6 +694,12 @@ def _condition(doctype: str, user: str) -> str:
 		)
 	if doctype in ("Contact", "Address"):
 		return _linked_customer_condition(doctype, user)
+	if doctype == "Item Price":
+		# standard prices stay visible; a client price only for the user's customers
+		return (
+			f"(ifnull(`tabItem Price`.`customer`, '') = ''"
+			f" or {_customer_in('`tabItem Price`.`customer`', user)} or {_owned(doctype, user)})"
+		)
 	# Sales Order, Sales Invoice, Delivery Note, POS Invoice
 	return f"({_customer_in(f'`tab{doctype}`.`customer`', user)} or {_owned(doctype, user)})"
 
@@ -712,6 +743,10 @@ def contact_query_conditions(user=None, doctype=None) -> str:
 
 def address_query_conditions(user=None, doctype=None) -> str:
 	return _query_conditions("Address", user)
+
+
+def item_price_query_conditions(user=None, doctype=None) -> str:
+	return _query_conditions("Item Price", user)
 
 
 def has_permission(doc, ptype=None, user=None, debug=False) -> bool:

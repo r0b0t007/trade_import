@@ -33,7 +33,7 @@ class TradeImportSettings(Document):
 		a reference list that is not an enabled selling list."""
 		from frappe.permissions import AUTOMATIC_ROLES
 
-		for fieldname in ("role_vente_sous_prix_liste", "role_commercial_limite"):
+		for fieldname in ("role_vente_sous_prix_liste", "role_commercial_limite", "role_prix_standard"):
 			role = self.get(fieldname)
 			if role and role in AUTOMATIC_ROLES:
 				frappe.throw(
@@ -56,12 +56,14 @@ class TradeImportSettings(Document):
 		Uses the rows of this document, not the cached settings, which are still stale here.
 		During a migration or fixture import errors are logged and the warnings are skipped.
 		"""
+		from trade_import.client_prices import keep_auto_insert_off
 		from trade_import.foreign_payables import (
 			_is_unattended,
 			ensure_payable_accounts,
 			warn_missing_unrealized_exchange_account,
 		)
 
+		keep_auto_insert_off(self)
 		currencies = [row.currency for row in self.supplier_currencies if row.currency]
 		unattended = _is_unattended()
 		ensure_payable_accounts(currencies=currencies, strict=not unattended)

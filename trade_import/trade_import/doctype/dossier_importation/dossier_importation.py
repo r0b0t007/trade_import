@@ -9,6 +9,12 @@ class DossierImportation(Document):
 	def before_insert(self):
 		pricing.apply_pricing_defaults(self)
 
+	def onload(self):
+		# the price update writes standard prices: the form hides the button from other users
+		from trade_import.client_prices import may_manage_standard_prices
+
+		self.set_onload("may_manage_standard_prices", may_manage_standard_prices())
+
 	def validate(self):
 		if not self.flags.get("from_linked_document"):
 			# A user save (form or REST API): what the server computes comes from the saved Dossier.

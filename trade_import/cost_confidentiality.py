@@ -24,11 +24,14 @@ What it misses, and this module adds:
     aggregate (`aggregate_on_field`) and any aggregate passed in `fields`.
   The overrides keep Frappe's signatures and hand over to Frappe's functions. `after_migrate` warns
   when another app's override of the same method takes precedence (the last one wins).
-- Payment Entries to suppliers, opt-in (`masquer_paiements_fournisseurs` in Trade Import Settings):
-  a user who may not read Supplier does not see them either.
+- Payment Entries to suppliers and buying prices, opt-in (`masquer_paiements_fournisseurs` in
+  Trade Import Settings): a user who may not read Supplier does not see them either, nor creates
+  or changes a buying price (an Item Price on a buying-only list).
 
 Still open, to close by configuration:
 
+- ERPNext's « Item Price Stock » report reads buying prices with Item Price read alone: restrict
+  its roles where buying prices are hidden.
 - Script reports ignore permlevel: Stock Balance, Stock Ledger, Stock Projected Qty, Gross Profit,
   Item-wise Purchase Register... Restrict them by the roles of each report. Number Cards and
   Dashboard Charts of type Report (and Custom charts) run such a report or source: same rule.
@@ -393,3 +396,38 @@ def payment_entry_query_conditions(user=None, doctype=None) -> str:
 		return ""
 	# entries with no party or another party type stay visible
 	return "ifnull(`tabPayment Entry`.`party_type`, '') != 'Supplier'"
+
+
+# Buying prices
+# -------------
+
+
+def _is_buying_price(price) -> bool:
+	return bool(cint(price.get("buying")) and not cint(price.get("selling")))
+
+
+def item_price_has_permission(doc, ptype=None, user=None, debug=False) -> bool:
+	user = user or frappe.session.user
+	return not _is_buying_price(doc) or not _hides_supplier_payments(user)
+
+
+def item_price_query_conditions(user=None, doctype=None) -> str:
+	user = user or frappe.session.user
+	if not _hides_supplier_payments(user):
+		return ""
+	return "not (ifnull(`tabItem Price`.`buying`, 0) = 1 and ifnull(`tabItem Price`.`selling`, 0) = 0)"
+
+
+def validate_buying_price(doc, method=None) -> None:
+	"""Item Price validate: a new price's list (and so its buying flag) is only known here, after the
+	create check, and a saved price may be moved to a buying list."""
+	user = frappe.session.user
+	if user == "Administrator" or not _hides_supplier_payments(user):
+		return
+	before = doc.get_doc_before_save()
+	if _is_buying_price(doc) or (before and _is_buying_price(before)):
+		frappe.throw(
+			_("Les prix d'achat sont réservés aux utilisateurs qui ont accès aux fournisseurs."),
+			frappe.PermissionError,
+			title=_("Prix d'achat"),
+		)

@@ -34,6 +34,10 @@ fixtures = [
 					"Journal Entry-dossier_importation",
 					"Journal Entry-type_frais_importation",
 					"Journal Entry-justificatif",
+					"Quotation Item-prix_standard",
+					"Sales Order Item-prix_standard",
+					"Delivery Note Item-prix_standard",
+					"Sales Invoice Item-prix_standard",
 				],
 			]
 		],
@@ -103,7 +107,16 @@ fixtures = [
 # page_js = {"page" : "public/js/file.js"}
 
 # include js in doctype views
-# doctype_js = {"doctype" : "public/js/doctype.js"}
+# Client prices (trade_import.client_prices): « Prix standard » on the sales rows, the client's
+# prices from the client form, the end date of a client price.
+doctype_js = {
+	"Quotation": "public/js/prix_standard.js",
+	"Sales Order": "public/js/prix_standard.js",
+	"Delivery Note": "public/js/prix_standard.js",
+	"Sales Invoice": "public/js/prix_standard.js",
+	"Customer": "public/js/customer_prices.js",
+	"Item Price": "public/js/item_price.js",
+}
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_kanban_js = {"doctype" : "public/js/doctype_kanban.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
@@ -201,7 +214,8 @@ fixtures = [
 # These only deny, on top of Frappe's and ERPNext's own rules, and return nothing while their
 # setting is off. One dict each: a second assignment would silently replace the first. Two modules
 # on one DocType: a list of both functions.
-# - trade_import.cost_confidentiality (Payment Entry: only with masquer_paiements_fournisseurs on)
+# - trade_import.cost_confidentiality (Payment Entry and buying Item Prices: only with
+#   masquer_paiements_fournisseurs on)
 # - trade_import.sales_controls (Trade Import Settings, section Ventes)
 permission_query_conditions = {
 	"Number Card": "trade_import.cost_confidentiality.number_card_query_conditions",
@@ -217,6 +231,10 @@ permission_query_conditions = {
 	"POS Invoice": "trade_import.sales_controls.pos_invoice_query_conditions",
 	"Contact": "trade_import.sales_controls.contact_query_conditions",
 	"Address": "trade_import.sales_controls.address_query_conditions",
+	"Item Price": [
+		"trade_import.cost_confidentiality.item_price_query_conditions",
+		"trade_import.sales_controls.item_price_query_conditions",
+	],
 }
 
 has_permission = {
@@ -233,6 +251,10 @@ has_permission = {
 	"POS Invoice": "trade_import.sales_controls.has_permission",
 	"Contact": "trade_import.sales_controls.has_permission",
 	"Address": "trade_import.sales_controls.has_permission",
+	"Item Price": [
+		"trade_import.cost_confidentiality.item_price_has_permission",
+		"trade_import.sales_controls.has_permission",
+	],
 }
 
 # Document Events
@@ -246,16 +268,32 @@ doc_events = {
 	"Customer": {
 		"before_insert": "trade_import.sales_controls.add_sales_person_to_new_customer",
 	},
+	# Buying prices hidden with supplier payments; client prices: end date, length, below-standard
+	# approval, standard prices kept to their role (and Stock Settings' auto prices off).
+	"Item Price": {
+		"validate": [
+			"trade_import.cost_confidentiality.validate_buying_price",
+			"trade_import.client_prices.validate_item_price",
+		],
+		"on_trash": "trade_import.client_prices.item_price_on_trash",
+	},
+	"Stock Settings": {
+		"validate": "trade_import.client_prices.stock_settings_validate",
+	},
 	"Company": {
 		"on_update": "trade_import.foreign_payables.company_on_update",
 	},
 	"Sales Invoice": {
-		"validate": "trade_import.stock_comptable.validate_sales_invoice",
+		"validate": [
+			"trade_import.stock_comptable.validate_sales_invoice",
+			"trade_import.client_prices.set_prix_standard",
+		],
 		"on_submit": "trade_import.stock_comptable.on_submit_sales_invoice",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_sales_invoice",
 		"before_submit": "trade_import.sales_controls.check_price_list_approval",
 	},
 	"Delivery Note": {
+		"validate": "trade_import.client_prices.set_prix_standard",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
 	},
 	"Purchase Receipt": {
@@ -319,9 +357,11 @@ doc_events = {
 	},
 	# Selling below the price list: only the role set in Trade Import Settings submits.
 	"Quotation": {
+		"validate": "trade_import.client_prices.set_prix_standard",
 		"before_submit": "trade_import.sales_controls.check_price_list_approval",
 	},
 	"Sales Order": {
+		"validate": "trade_import.client_prices.set_prix_standard",
 		"before_submit": "trade_import.sales_controls.check_price_list_approval",
 	},
 	"POS Invoice": {
@@ -385,9 +425,10 @@ override_whitelisted_methods = {
 # each overriding function accepts a `data` argument;
 # generated from the base implementation of the doctype dashboard,
 # along with any modifications made in other Frappe apps
-# override_doctype_dashboards = {
-# 	"Task": "trade_import.task.get_dashboard_data"
-# }
+# Client prices: the client's Item Prices in the Connexions of the client form.
+override_doctype_dashboards = {
+	"Customer": "trade_import.client_prices.customer_dashboard",
+}
 
 # exempt linked doctypes from being automatically cancelled
 #
@@ -401,8 +442,13 @@ after_migrate = ["trade_import.cost_confidentiality.warn_if_overridden_elsewhere
 
 ignore_links_on_delete = ["Stock Comptable Entry"]
 
-# Create the foreign-currency supplier payable accounts once the setup wizard has made the company.
-setup_wizard_complete = ["trade_import.foreign_payables.after_setup_wizard"]
+# After the setup wizard: the foreign-currency supplier payable accounts once it has made the
+# company, and Stock Settings auto insert of item prices switched off again (client prices).
+setup_wizard_complete = [
+	"trade_import.foreign_payables.after_setup_wizard",
+	# the wizard switches on Stock Settings auto insert of item prices: off again with role_prix_standard
+	"trade_import.client_prices.keep_auto_insert_off",
+]
 
 # Request Events
 # ----------------

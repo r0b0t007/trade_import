@@ -519,8 +519,9 @@ function can_finalise() {
 	);
 }
 
-// Same rule as the server's access.require_price_update.
-function can_update_prices() {
+// Same rule as the server's access.require_price_update (role_prix_standard comes from onload).
+function can_update_prices(frm) {
+	if ((frm.doc.__onload || {}).may_manage_standard_prices === false) return false;
 	return (
 		frappe.user.has_role(IMPORT_MANAGER_ROLES) ||
 		(frappe.model.can_create("Item Price") && frappe.model.can_write("Item Price"))
@@ -529,7 +530,7 @@ function can_update_prices() {
 
 function add_price_button(frm, group) {
 	const suggested = (frm.doc.prix || []).some((row) => flt(row.cout_unitaire) > 0);
-	if (!frm.doc.liste_prix || !suggested || !can_update_prices()) return;
+	if (!frm.doc.liste_prix || !suggested || !can_update_prices(frm)) return;
 	frm.add_custom_button(
 		__("Mettre à jour la liste de prix"),
 		() => show_price_dialog(frm),
