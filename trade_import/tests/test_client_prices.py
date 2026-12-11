@@ -187,7 +187,8 @@ class TestItemPriceRules(ClientPricesTestCase):
 			)
 
 	def test_a_note_saved_from_the_form_is_not_a_new_approval(self):
-		below = self.price(self.customer, user=self.approving_pricer, valid_upto=add_days(nowdate(), 30))
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE):
+			below = self.price(self.customer, user=self.approving_pricer, valid_upto=add_days(nowdate(), 30))
 		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE), as_user(self.pricer):
 			# the Desk sends the document as JSON: dates as text
 			doc = frappe.get_doc(json.loads(frappe.get_doc("Item Price", below.name).as_json()))
