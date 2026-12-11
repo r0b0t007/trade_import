@@ -157,7 +157,7 @@
    "permlevel": 1
   },
   {
-   "description": "Seuls les utilisateurs de ce rôle (et l'Administrateur) créent, modifient ou suppriment un prix d'article de vente sans client, c'est-à-dire un prix standard. Les autres utilisateurs autorisés sur les prix d'article ne gèrent que les prix client. « Insérer automatiquement le prix de l'article s'il manque » (paramètres de stock) est alors désactivé : il créerait des prix standard depuis les documents de vente. Vide : contrôle désactivé.",
+   "description": "Seuls les utilisateurs de ce rôle (et l'Administrateur) créent, modifient ou suppriment un prix d'article de vente sans client, c'est-à-dire un prix standard. Les autres utilisateurs autorisés sur les prix d'article ne gèrent que les prix client. « Insérer automatiquement le prix de l'article s'il manque » et « Mettre à jour le prix existant » (paramètres de stock) restent alors désactivés : ils écriraient des prix standard depuis les documents de vente. Ils ne mettent donc plus à jour non plus les listes d'achat depuis les documents d'achat. Vide : contrôle désactivé.",
    "fieldname": "role_prix_standard",
    "fieldtype": "Link",
    "label": "Rôle qui gère les prix standard",

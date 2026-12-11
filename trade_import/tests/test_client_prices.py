@@ -2,6 +2,7 @@
 prices kept to their role, buying prices hidden, and the standard price shown beside the price on
 the sales rows (CHW-387)."""
 
+import json
 from unittest.mock import patch
 
 import frappe
@@ -168,6 +169,38 @@ class TestItemPriceRules(ClientPricesTestCase):
 				below.valid_upto = add_days(end, 30)  # extending it is a new approval
 				with self.assertRaises(frappe.PermissionError):
 					below.save()
+
+	def test_a_planned_rise_of_the_standard_price_counts(self):
+		# a promotion or the current price today, a higher standard price planned: the client price
+		# is compared with the highest standard price while it is valid
+		self.price(rate=LIST_RATE + 20, valid_from=add_days(nowdate(), 10))
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE):
+			with self.assertRaises(frappe.PermissionError):
+				self.price(
+					self.customer, rate=LIST_RATE + 10, user=self.pricer, valid_upto=add_days(nowdate(), 30)
+				)
+			# ended before the rise: compared with today's price only
+			self.assertTrue(
+				self.price(
+					self.customer, rate=LIST_RATE + 10, user=self.pricer, valid_upto=add_days(nowdate(), 5)
+				).name
+			)
+
+	def test_a_note_saved_from_the_form_is_not_a_new_approval(self):
+		below = self.price(self.customer, user=self.approving_pricer, valid_upto=add_days(nowdate(), 30))
+		with self.settings(role_vente_sous_prix_liste=APPROVER_ROLE), as_user(self.pricer):
+			# the Desk sends the document as JSON: dates as text
+			doc = frappe.get_doc(json.loads(frappe.get_doc("Item Price", below.name).as_json()))
+			doc.note = "_Test note"
+			doc.save()
+
+	def test_a_standard_price_cannot_be_moved_to_a_buying_list(self):
+		standard = self.price(rate=120, valid_from=add_days(nowdate(), 10))
+		with self.settings(role_prix_standard=STANDARD_ROLE), as_user(self.pricer):
+			doc = frappe.get_doc("Item Price", standard.name)
+			doc.price_list = self.buying_list()
+			with self.assertRaisesRegex(frappe.PermissionError, STANDARD_ROLE):
+				doc.save()
 
 	def test_a_client_price_lasts_at_most_the_set_months(self):
 		with self.settings(duree_max_prix_client=12):

@@ -30,6 +30,8 @@ What it misses, and this module adds:
 
 Still open, to close by configuration:
 
+- ERPNext's « Item Price Stock » report reads buying prices with Item Price read alone: restrict
+  its roles where buying prices are hidden.
 - Script reports ignore permlevel: Stock Balance, Stock Ledger, Stock Projected Qty, Gross Profit,
   Item-wise Purchase Register... Restrict them by the roles of each report. Number Cards and
   Dashboard Charts of type Report (and Custom charts) run such a report or source: same rule.

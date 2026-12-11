@@ -17,9 +17,10 @@ A. Item Price rules, from Trade Import Settings (section « Ventes »), on selli
      from sales documents for any Item Price writer (the update without any validation), are kept
      off while the role is set.
    - `role_vente_sous_prix_liste` (the below-price approval, sales_controls part A): a client price
-     is a reference price there, so it is an approval given in advance. Below the standard price of
-     its list, unit and start date (or without one), only that role creates it or changes its
-     price, dates, unit, item, list or client.
+     is a reference price there, so it is an approval given in advance. Below the highest standard
+     price of its item, list, unit and batch while it is valid (or without one), only that role
+     creates it or changes its price, dates, unit, item, list or client. A standard price raised
+     after the client price was set does not undo that approval: the client price ends by its date.
 
 B. « Prix standard » on the rows of quotations, sales orders, delivery notes and sales invoices:
    the item's standard price on the document's price list, in the row's UOM and the document's
@@ -34,6 +35,7 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 from frappe.model.meta import get_field_precision
+from frappe.query_builder.functions import IfNull, Max
 from frappe.utils import add_months, cint, flt, getdate, nowdate
 
 from trade_import.sales_controls import _reference_price_list, list_price
@@ -87,9 +89,24 @@ def _refuse_standard(doc) -> None:
 	)
 
 
+DATE_TERMS = ("valid_from", "valid_upto")
+NUMBER_TERMS = ("price_list_rate", "packing_unit")
+
+
+def _term(field, value):
+	"""A term as compared: the Desk sends dates as text, a saved price holds dates; empty is None."""
+	if field in DATE_TERMS:
+		return getdate(value) if value else None
+	if field in NUMBER_TERMS:
+		return flt(value)
+	return value or None
+
+
 def _terms_changed(doc) -> bool:
 	before = doc.get_doc_before_save()
-	return not before or any(doc.get(field) != before.get(field) for field in PRICE_TERMS)
+	return not before or any(
+		_term(field, doc.get(field)) != _term(field, before.get(field)) for field in PRICE_TERMS
+	)
 
 
 def _start(doc):
@@ -97,15 +114,27 @@ def _start(doc):
 
 
 def standard_price_for(doc) -> float | None:
-	"""The standard price of the client price's item, list and unit at its start (today when it
-	started earlier); None when there is none."""
-	from erpnext.stock.get_item_details import get_item_price
-
-	date = max(_start(doc), getdate(nowdate()))
-	prices = get_item_price(
-		{"price_list": doc.price_list, "uom": doc.uom, "transaction_date": date}, doc.item_code
+	"""The highest standard price of the client price's item, list, unit and batch while the client
+	price is valid (from its start, or today, to its end): a promotion today or a rise already
+	planned does not let it slip under the standard price. None when there is none."""
+	ip = frappe.qb.DocType("Item Price")
+	query = (
+		frappe.qb.from_(ip)
+		.select(Max(ip.price_list_rate))
+		.where(
+			(ip.item_code == doc.item_code)
+			& (ip.price_list == doc.price_list)
+			& (IfNull(ip.uom, "").isin(["", doc.uom or ""]))
+			& (IfNull(ip.batch_no, "").isin(["", doc.batch_no or ""]))
+			& (IfNull(ip.customer, "") == "")
+			& (IfNull(ip.supplier, "") == "")
+			& (IfNull(ip.valid_upto, "2500-12-31") >= _start(doc))
+		)
 	)
-	return flt(prices[0].price_list_rate) if prices else None
+	if doc.valid_upto:
+		query = query.where(IfNull(ip.valid_from, "2000-01-01") <= getdate(doc.valid_upto))
+	rate = query.run()[0][0]
+	return flt(rate) if rate is not None else None
 
 
 def _check_client_price(doc) -> None:
@@ -143,7 +172,10 @@ def _check_client_price(doc) -> None:
 
 
 def validate_item_price(doc, method=None):
-	"""Item Price validate: the client price rules, and who touches a standard price."""
+	"""Item Price validate: who touches a standard price (also one moved to a buying list), and the
+	client price rules."""
+	if (_is_standard(doc) or _is_standard(doc.get_doc_before_save())) and not may_manage_standard_prices():
+		_refuse_standard(doc)
 	if not doc.selling:
 		return
 	if doc.customer:
@@ -156,8 +188,6 @@ def validate_item_price(doc, method=None):
 			)
 		if _terms_changed(doc):
 			_check_client_price(doc)
-	if (_is_standard(doc) or _is_standard(doc.get_doc_before_save())) and not may_manage_standard_prices():
-		_refuse_standard(doc)
 
 
 AUTO_PRICE_FIELDS = ("auto_insert_price_list_rate_if_missing", "update_existing_price_list_rate")
@@ -284,7 +314,7 @@ def get_prix_standard(doc: str | dict) -> dict[str, float]:
 		row = frappe._dict(
 			{f: _text(sent.get(f)) for f in ("name", "item_code", "uom", "stock_uom", "batch_no")}
 		)
-		if not (row.name and row.item_code):
+		if not (row.name and row.item_code) or not frappe.has_permission("Item", "read", row.item_code):
 			continue
 		row.stock_uom = row.stock_uom or frappe.get_cached_value("Item", row.item_code, "stock_uom")
 		row.uom = row.uom or row.stock_uom
