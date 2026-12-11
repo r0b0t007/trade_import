@@ -196,9 +196,10 @@ class TestItemPriceRules(ClientPricesTestCase):
 
 	def test_a_standard_price_cannot_be_moved_to_a_buying_list(self):
 		standard = self.price(rate=120, valid_from=add_days(nowdate(), 10))
+		buying_list = self.buying_list()  # as Administrator: a fresh site makes it the buying default
 		with self.settings(role_prix_standard=STANDARD_ROLE), as_user(self.pricer):
 			doc = frappe.get_doc("Item Price", standard.name)
-			doc.price_list = self.buying_list()
+			doc.price_list = buying_list
 			with self.assertRaisesRegex(frappe.PermissionError, STANDARD_ROLE):
 				doc.save()
 
