@@ -359,6 +359,13 @@ class TestClientForm(ClientPricesTestCase):
 		# the quick entry has no client and no dates: a client price could not get its end date
 		self.assertFalse(frappe.get_meta("Item Price").quick_entry)
 
+	def test_the_price_forms_hide_what_nobody_chooses(self):
+		meta = frappe.get_meta("Item Price")
+		self.assertTrue(meta.get_field("buying").hidden)
+		self.assertTrue(meta.get_field("selling").hidden)
+		self.assertIn('frappe.defaults.get_default("currency")', meta.get_field("currency").depends_on)
+		self.assertTrue(frappe.get_meta("Price List").get_field("countries").hidden)
+
 	def test_the_client_prices_are_in_the_connections(self):
 		from erpnext.selling.doctype.customer.customer_dashboard import get_data
 
