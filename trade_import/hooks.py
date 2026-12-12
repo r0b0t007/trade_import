@@ -68,8 +68,10 @@ fixtures = [
 	# Less noise on prices, nothing a user chooses there:
 	# - Achat and Vente are read-only copies of the price list's kind;
 	# - the price's currency is a read-only copy of its list's, shown only when it is not the
-	#   company's;
-	# - the price list's countries are never read by ERPNext.
+	#   system's default currency;
+	# - the price list's countries show only once a list has some: they restrict the list to
+	#   clients addressed in those countries (ERPNext refuses a sales document otherwise), so a
+	#   list that has them must still show them.
 	{
 		"dt": "Property Setter",
 		"filters": [
@@ -81,7 +83,7 @@ fixtures = [
 					"Item Price-buying-hidden",
 					"Item Price-selling-hidden",
 					"Item Price-currency-depends_on",
-					"Price List-countries-hidden",
+					"Price List-countries-depends_on",
 				],
 			]
 		],

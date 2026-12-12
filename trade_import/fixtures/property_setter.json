@@ -29,7 +29,7 @@
   "property": "depends_on",
   "property_type": "Code",
   "row_name": null,
-  "value": "eval:doc.currency && doc.currency != frappe.defaults.get_default(\"currency\")"
+  "value": "eval:doc.currency && doc.currency != frappe.boot.sysdefaults.currency"
  },
  {
   "default_value": null,
@@ -73,10 +73,10 @@
   "is_system_generated": 0,
   "modified": "2026-12-12 18:00:00",
   "module": "Trade Import",
-  "name": "Price List-countries-hidden",
-  "property": "hidden",
-  "property_type": "Check",
+  "name": "Price List-countries-depends_on",
+  "property": "depends_on",
+  "property_type": "Code",
   "row_name": null,
-  "value": "1"
+  "value": "eval:(doc.countries || []).length"
  }
 ]

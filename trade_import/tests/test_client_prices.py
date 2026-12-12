@@ -363,8 +363,11 @@ class TestClientForm(ClientPricesTestCase):
 		meta = frappe.get_meta("Item Price")
 		self.assertTrue(meta.get_field("buying").hidden)
 		self.assertTrue(meta.get_field("selling").hidden)
-		self.assertIn('frappe.defaults.get_default("currency")', meta.get_field("currency").depends_on)
-		self.assertTrue(frappe.get_meta("Price List").get_field("countries").hidden)
+		self.assertIn("frappe.boot.sysdefaults.currency", meta.get_field("currency").depends_on)
+		# a list restricted to some countries refuses clients elsewhere: it must still show them
+		countries = frappe.get_meta("Price List").get_field("countries")
+		self.assertFalse(countries.hidden)
+		self.assertEqual(countries.depends_on, "eval:(doc.countries || []).length")
 
 	def test_the_client_prices_are_in_the_connections(self):
 		from erpnext.selling.doctype.customer.customer_dashboard import get_data
