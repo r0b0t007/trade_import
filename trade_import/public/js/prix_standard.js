@@ -14,7 +14,10 @@ if (!window.trade_import_prix_standard) {
 	const PARENTS = ["Quotation", "Sales Order", "Delivery Note", "Sales Invoice"];
 	const ROW_FIELDS = ["item_code", "uom", "stock_uom", "conversion_factor", "qty", "batch_no"];
 
-	frappe.dom.set_style(".data-row.ti-prix-client { background-color: var(--bg-yellow); }");
+	// the cells too: a themed desk paints each grid cell, which hides the row's background
+	frappe.dom.set_style(
+		".data-row.ti-prix-client, .data-row.ti-prix-client > .col { background-color: var(--bg-yellow); }"
+	);
 
 	// a pricing rule of type Rate also writes the list price: not a client price
 	const is_client_price = (row) => {
