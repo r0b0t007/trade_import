@@ -355,6 +355,10 @@ class TestPrixStandard(ClientPricesTestCase):
 
 
 class TestClientForm(ClientPricesTestCase):
+	def test_a_new_price_opens_the_full_form(self):
+		# the quick entry has no client and no dates: a client price could not get its end date
+		self.assertFalse(frappe.get_meta("Item Price").quick_entry)
+
 	def test_the_client_prices_are_in_the_connections(self):
 		from erpnext.selling.doctype.customer.customer_dashboard import get_data
 

@@ -1,7 +1,7 @@
 // « Prix standard » beside the price on the sales rows (trade_import.client_prices, CHW-387).
 //
-// The server fills it on save. While a draft is edited it follows each row's list price, which
-// ERPNext sets after an item, a UOM, a client or a price list is chosen. A row whose list price
+// The server fills it on save. While a draft is edited it follows each row's item, rate and list
+// price, which ERPNext sets after an item, a UOM, a client or a price list is chosen. A row whose list price
 // differs from its standard price (and comes from no pricing rule) carries a client price and is
 // highlighted. Display only: the server never reads this field back.
 //
@@ -79,6 +79,9 @@ if (!window.trade_import_prix_standard) {
 			plc_conversion_rate: refresh_prices,
 		});
 		frappe.ui.form.on(`${parent} Item`, {
+			// ERPNext writes a fetched list price silently, then sets the rate: follow the rate too
+			item_code: refresh_prices,
+			rate: refresh_prices,
 			price_list_rate: refresh_prices,
 			uom: refresh_prices,
 			conversion_factor: refresh_prices,
