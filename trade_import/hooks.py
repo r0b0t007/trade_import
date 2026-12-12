@@ -63,6 +63,9 @@ fixtures = [
 		],
 	},
 	{"dt": "Role", "filters": [["name", "in", ["Responsable Import"]]]},
+	# Client prices: the full Item Price form, with the client and the dates (the quick entry has
+	# only the item, unit, list and price, so a client price could not get its end date there).
+	{"dt": "Property Setter", "filters": [["name", "in", ["Item Price-main-quick_entry"]]]},
 ]
 
 # Each item in the list will be shown as an app in the apps page
