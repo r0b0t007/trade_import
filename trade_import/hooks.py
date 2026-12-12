@@ -65,7 +65,29 @@ fixtures = [
 	{"dt": "Role", "filters": [["name", "in", ["Responsable Import"]]]},
 	# Client prices: the full Item Price form, with the client and the dates (the quick entry has
 	# only the item, unit, list and price, so a client price could not get its end date there).
-	{"dt": "Property Setter", "filters": [["name", "in", ["Item Price-main-quick_entry"]]]},
+	# Less noise on prices, nothing a user chooses there:
+	# - Achat and Vente are read-only copies of the price list's kind;
+	# - the price's currency is a read-only copy of its list's, shown only when it is not the
+	#   system's default currency;
+	# - the price list's countries show only once a list has some: they restrict the list to
+	#   clients addressed in those countries (ERPNext refuses a sales document otherwise), so a
+	#   list that has them must still show them.
+	{
+		"dt": "Property Setter",
+		"filters": [
+			[
+				"name",
+				"in",
+				[
+					"Item Price-main-quick_entry",
+					"Item Price-buying-hidden",
+					"Item Price-selling-hidden",
+					"Item Price-currency-depends_on",
+					"Price List-countries-depends_on",
+				],
+			]
+		],
+	},
 ]
 
 # Each item in the list will be shown as an app in the apps page
