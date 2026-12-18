@@ -6,6 +6,11 @@ import frappe
 from frappe.utils import getdate, nowdate
 
 
+def site_stock_uom() -> str:
+	"""ERPNext's default unit « Nos », or the name a tenant gave it: Stock Settings holds it."""
+	return frappe.db.get_single_value("Stock Settings", "stock_uom") or "Nos"
+
+
 def make_user(email: str, *roles: str, case=None) -> str:
 	"""A desk user with exactly these roles. The test's rollback removes it; its cached roles are cleared.
 
@@ -152,7 +157,9 @@ def _ensure_test_master_data() -> tuple[str, str, str, str, str, str]:
 		).insert(ignore_permissions=True)
 		item_group = ig.name
 
-	uom = frappe.db.get_value("UOM", {"enabled": 1}, "name")
+	uom = site_stock_uom()
+	if not frappe.db.exists("UOM", uom):
+		uom = frappe.db.get_value("UOM", {"enabled": 1}, "name")
 	if not uom:
 		u = frappe.get_doc({"doctype": "UOM", "uom_name": "Nos", "enabled": 1}).insert(
 			ignore_permissions=True

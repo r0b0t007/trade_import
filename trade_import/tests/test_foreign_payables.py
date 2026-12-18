@@ -6,7 +6,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import flt, nowdate
 
 from trade_import import foreign_payables
-from trade_import.tests.utils import _ensure_test_master_data
+from trade_import.tests.utils import _ensure_test_master_data, site_stock_uom
 
 CURRENCY = "CHF"
 OTHER_CURRENCY = "EUR"
@@ -193,7 +193,7 @@ class TestForeignPayables(IntegrationTestCase):
 					"item_code": "_Test FX Service",
 					"item_name": "_Test FX Service",
 					"item_group": item_group,
-					"stock_uom": "Nos",
+					"stock_uom": site_stock_uom(),
 					"is_stock_item": 0,
 				}
 			).insert(ignore_permissions=True)

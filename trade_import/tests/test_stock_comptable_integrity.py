@@ -8,7 +8,7 @@ from trade_import import stock_comptable
 from trade_import.patches import add_unique_stock_comptable_bin as unique_bin_patch
 from trade_import.stock_comptable import get_stock_comptable_qty
 from trade_import.tests.test_stock_comptable import _get_real_stock_qty
-from trade_import.tests.utils import _ensure_test_master_data
+from trade_import.tests.utils import _ensure_test_master_data, site_stock_uom
 from trade_import.trade_import.doctype.trade_import_settings.trade_import_settings import (
 	TradeImportSettings,
 )
@@ -415,14 +415,14 @@ class TestStockComptableIntegrity(IntegrationTestCase):
 		prev = frappe.flags.in_stock_comptable_posting
 		frappe.flags.in_stock_comptable_posting = True
 		try:
-			stock_comptable._get_or_create_bin(self.item_code, self.warehouse, self.company, "Nos")
+			stock_comptable._get_or_create_bin(self.item_code, self.warehouse, self.company, site_stock_uom())
 			duplicate = frappe.get_doc(
 				{
 					"doctype": "Stock Comptable Bin",
 					"item_code": self.item_code,
 					"warehouse": self.warehouse,
 					"company": self.company,
-					"stock_uom": "Nos",
+					"stock_uom": site_stock_uom(),
 					"actual_qty": 0,
 				}
 			)
@@ -437,7 +437,7 @@ class TestStockComptableIntegrity(IntegrationTestCase):
 		frappe.flags.in_stock_comptable_posting = True
 		try:
 			winner, _qty = stock_comptable._get_or_create_bin(
-				self.item_code, self.warehouse, self.company, "Nos"
+				self.item_code, self.warehouse, self.company, site_stock_uom()
 			)
 			frappe.db.set_value("Stock Comptable Bin", winner, "actual_qty", 4.0)
 
@@ -456,7 +456,7 @@ class TestStockComptableIntegrity(IntegrationTestCase):
 				patch.object(stock_comptable.frappe, "clear_messages") as clear_messages,
 			):
 				result = stock_comptable._get_or_create_bin(
-					self.item_code, self.warehouse, self.company, "Nos"
+					self.item_code, self.warehouse, self.company, site_stock_uom()
 				)
 		finally:
 			frappe.flags.in_stock_comptable_posting = prev
@@ -525,7 +525,7 @@ class TestStockComptableIntegrity(IntegrationTestCase):
 				posting_date=nowdate(),
 				posting_time=nowtime(),
 			)
-			base = {"item_code": self.item_code, "warehouse": self.warehouse, "stock_uom": "Nos"}
+			base = {"item_code": self.item_code, "warehouse": self.warehouse, "stock_uom": site_stock_uom()}
 			# Consume 3 and produce 3 of the same item in one warehouse: net 0, so the balance of 2
 			# is never negative at the end, even though it dips to -1 between the two rows.
 			stock_comptable._post_movements(
@@ -547,7 +547,7 @@ class TestStockComptableIntegrity(IntegrationTestCase):
 				posting_date=nowdate(),
 				posting_time=nowtime(),
 			)
-			base = {"item_code": self.item_code, "warehouse": self.warehouse, "stock_uom": "Nos"}
+			base = {"item_code": self.item_code, "warehouse": self.warehouse, "stock_uom": site_stock_uom()}
 			stock_comptable._post_movements(
 				[{**base, "actual_qty": 3.0}, {**base, "actual_qty": -1.0}], voucher
 			)
