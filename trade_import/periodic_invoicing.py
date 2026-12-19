@@ -11,10 +11,13 @@ What goes on the invoice:
   ERPNext's own « Sales Invoice from Delivery Note » counts it;
 - delivery notes are put on the same invoice only when the invoice can stand for each of them:
   same currency and exchange rate, same tax rows (charge type, account, rate, tax category) and
-  same header discount percentage. A delivery note with a fixed charge (an « Actual » tax row,
-  such as a transport amount) or a fixed discount amount gets an invoice of its own: ERPNext keeps
-  the tax rows and the header of the last note mapped, so a merged invoice would charge one
-  transport for several, or spread one note's discount over the others;
+  same header discount percentage;
+- a fixed charge (an « Actual » tax row, such as a transport amount per delivery) is added up:
+  three notes with 50 of transport each give one invoice with 150. ERPNext alone would keep the
+  last note's 50. The charge of a note that is already partly invoiced is left out: it went on
+  that note's first invoice;
+- a delivery note with a fixed discount amount gets an invoice of its own: the amount cannot be
+  spread over the other notes;
 - the other header fields (price list, cost centre, project, addresses, sales partner, payment
   terms) are those of the last delivery note of the invoice, as when ERPNext's « Get Items From »
   adds several notes to an invoice;
@@ -86,6 +89,7 @@ def get_unbilled_delivery_notes(customer: str, company: str, to_date=None) -> li
 			delivery_note.posting_date,
 			delivery_note.currency,
 			delivery_note.conversion_rate,
+			delivery_note.per_billed,
 			delivery_note.tax_category,
 			delivery_note.apply_discount_on,
 			delivery_note.additional_discount_percentage,
@@ -127,7 +131,6 @@ def _remarks(delivery_notes: list[frappe._dict]) -> str:
 def _group_keys(delivery_notes: list[frappe._dict]) -> dict[str, tuple]:
 	"""Delivery note -> what it must share with another note to be on the same invoice."""
 	taxes: dict[str, list] = {}
-	fixed_charge = set()
 	if delivery_notes:
 		for tax in frappe.get_all(
 			"Sales Taxes and Charges",
@@ -143,8 +146,7 @@ def _group_keys(delivery_notes: list[frappe._dict]) -> dict[str, tuple]:
 			],
 			order_by="parent, idx",
 		):
-			if tax.charge_type == "Actual":
-				fixed_charge.add(tax.parent)
+			# the amount of a fixed charge is not part of the key: it is added up on the invoice
 			taxes.setdefault(tax.parent, []).append(
 				(
 					tax.charge_type,
@@ -158,7 +160,7 @@ def _group_keys(delivery_notes: list[frappe._dict]) -> dict[str, tuple]:
 	keys = {}
 	for row in delivery_notes:
 		percentage = flt(row.additional_discount_percentage)
-		if row.name in fixed_charge or (flt(row.discount_amount) and not percentage):
+		if flt(row.discount_amount) and not percentage:
 			keys[row.name] = ("alone", row.name)
 			continue
 		keys[row.name] = (
@@ -171,10 +173,31 @@ def _group_keys(delivery_notes: list[frappe._dict]) -> dict[str, tuple]:
 	return keys
 
 
+def _add_up_fixed_charges(invoice, delivery_notes: list[frappe._dict]) -> None:
+	"""The invoice has the tax rows of the last note mapped. Its fixed charges become the sum of
+	those of every note of the invoice (same rows, by `_group_keys`), a note already partly invoiced
+	left out: its charge went on its first invoice."""
+	rows = [tax for tax in invoice.get("taxes") or [] if tax.charge_type == "Actual"]
+	if not rows:
+		return
+	fresh = [row.name for row in delivery_notes if not flt(row.per_billed)]
+	totals: dict[int, float] = {}
+	if fresh:
+		for tax in frappe.get_all(
+			"Sales Taxes and Charges",
+			filters={"parenttype": "Delivery Note", "parent": ("in", fresh), "charge_type": "Actual"},
+			fields=["idx", "tax_amount"],
+		):
+			totals[tax.idx] = totals.get(tax.idx, 0.0) + flt(tax.tax_amount)
+	for tax in rows:
+		tax.tax_amount = flt(totals.get(tax.idx), tax.precision("tax_amount"))
+
+
 def _make_invoice(delivery_notes: list[frappe._dict], posting_date) -> str:
 	invoice = None
 	for row in delivery_notes:
 		invoice = make_sales_invoice(row.name, invoice)
+	_add_up_fixed_charges(invoice, delivery_notes)
 	invoice.flags.periodic_invoicing = True
 	invoice.set_posting_time = 1
 	invoice.posting_date = posting_date

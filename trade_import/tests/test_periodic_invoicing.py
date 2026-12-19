@@ -304,23 +304,51 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 			totals[invoice.items[0].delivery_note] = flt(invoice.grand_total)
 		self.assertEqual(totals, {taxed.name: 480, exempt.name: 600})
 
-	def test_a_fixed_charge_keeps_its_delivery_note_on_its_own_invoice(self):
-		transport = {
+	def _transport(self, amount: float = 50) -> dict:
+		return {
 			"charge_type": "Actual",
-			"account_head": self._tax_account(),
+			# not the VAT account: two tax rows on one account are not told apart
+			"account_head": frappe.db.get_value(
+				"Account", {"company": self.company, "root_type": "Income", "is_group": 0}, "name"
+			),
 			"description": "Transport",
-			"tax_amount": 50,
+			"tax_amount": amount,
 		}
-		first = self._deliver_with(4, taxes=[transport])
-		second = self._deliver_with(6, taxes=[transport])
+
+	def test_fixed_charges_are_added_up_on_one_invoice(self):
+		self._deliver_with(4, taxes=[self._transport(50)])
+		self._deliver_with(6, taxes=[self._transport(30)])
+		self._deliver_with(1, taxes=[self._transport(50)])
 		result = self._invoice()
-		self.assertEqual(len(result.invoices), 2)
-		totals = {}
-		for name in result.invoices:
-			invoice = frappe.get_doc("Sales Invoice", name)
-			totals[invoice.items[0].delivery_note] = flt(invoice.grand_total)
-		# each transport amount is charged once
-		self.assertEqual(totals, {first.name: 450, second.name: 650})
+		self.assertEqual(len(result.invoices), 1)
+		invoice = frappe.get_doc("Sales Invoice", result.invoices[0])
+		self.assertEqual(len(invoice.taxes), 1)
+		self.assertEqual(flt(invoice.taxes[0].tax_amount), 130)  # each transport once
+		self.assertEqual(flt(invoice.net_total), 1100)
+		self.assertEqual(flt(invoice.grand_total), 1230)
+
+	def test_fixed_charges_with_vat_on_the_goods(self):
+		taxes = [self._vat(), self._transport(50)]
+		self._deliver_with(4, taxes=taxes)
+		self._deliver_with(6, taxes=taxes)
+		invoice = frappe.get_doc("Sales Invoice", self._invoice().invoices[0])
+		# 1000 of goods, 20 % of VAT on them, two transports
+		self.assertEqual(flt(invoice.grand_total), 1300)
+
+	def test_fixed_charge_of_a_partly_invoiced_note_is_not_charged_twice(self):
+		started = self._deliver_with(10, taxes=[self._transport(50)])
+		partial = make_sales_invoice(started.name)
+		partial.items[0].qty = 3
+		partial.flags.periodic_invoicing = True
+		partial.insert()
+		partial.submit()
+		self.assertEqual(flt(partial.grand_total), 350)  # its transport is on this first invoice
+		self._deliver_with(6, taxes=[self._transport(50)])
+
+		invoice = frappe.get_doc("Sales Invoice", self._invoice().invoices[0])
+		self.assertEqual(flt(invoice.net_total), 1300)  # 7 left of the first note, 6 of the second
+		self.assertEqual(flt(invoice.taxes[0].tax_amount), 50)
+		self.assertEqual(flt(invoice.grand_total), 1350)
 
 	def test_header_discounts_are_not_spread_over_other_delivery_notes(self):
 		discounted = self._deliver_with(4, additional_discount_percentage=10)
