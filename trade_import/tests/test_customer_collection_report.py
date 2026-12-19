@@ -6,7 +6,7 @@ from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_retu
 from frappe.tests import IntegrationTestCase, UnitTestCase
 from frappe.utils import flt, getdate, nowdate
 
-from trade_import.tests.utils import _ensure_test_master_data, as_user, make_user
+from trade_import.tests.utils import _ensure_test_master_data, as_user, clear_request_cache, make_user
 from trade_import.trade_import.report.customer_collection_by_month import (
 	customer_collection_by_month as report,
 )
@@ -59,6 +59,12 @@ class TestBuildRows(UnitTestCase):
 		self.assertEqual(row.credits, -900)
 		self.assertEqual((row.month_2, row.month_2_state), (0, report.PAID))
 		self.assertEqual(row.total, -900)
+
+	def test_unpaid_month_is_not_diluted_by_what_is_not_a_charge(self):
+		# an advance of 1000 with nothing charged (amount 0) next to an unpaid invoice of 1000
+		row = self._rows([("A", "2026-05-02", 0, -600), ("A", "2026-05-10", 1000, 1000)])["A"]
+		self.assertEqual((row.month_5, row.month_5_state), (1000, report.UNPAID))
+		self.assertEqual(row.credits, -600)
 
 	def test_largest_debt_first(self):
 		rows = self._rows([("A", "2026-02-01", 100, 100), ("B", "2026-02-01", 900, 900)])
@@ -212,6 +218,38 @@ class TestCustomerCollectionReport(IntegrationTestCase):
 		self.assertEqual(flt(before.month_6), 400)
 		self.assertEqual(before.month_6_state, report.PARTLY_PAID)
 
+	def test_settled_invoice_of_a_previous_year_is_left_out(self):
+		old = self._invoice(700, posting_date=self._previous_year_date())
+		self._pay(old, 700)
+		self.assertNotIn(self.customer, self._run().rows)
+		# in its own year it is there, paid
+		before = self._run(year=self.year - 1).rows[self.customer]
+		self.assertEqual((flt(before.month_6), before.month_6_state), (0, report.PAID))
+
+	def test_voucher_with_no_row_of_its_own_stays_in_the_total(self):
+		"""ERPNext posts an exchange-rate revaluation against a voucher that does not exist."""
+		invoice = self._invoice(1000)
+		model = frappe.get_doc(
+			"Payment Ledger Entry", {"voucher_no": invoice.name, "against_voucher_no": invoice.name}
+		)
+		for amount, number in ((300, "_Test RC REVAL-1"), (-120, "_Test RC REVAL-2")):
+			entry = frappe.copy_doc(model)
+			entry.update(
+				{
+					"voucher_type": "Journal Entry",
+					"voucher_no": f"{number}-JV",
+					"against_voucher_type": "Exchange Rate Revaluation",
+					"against_voucher_no": number,
+					"amount": amount,
+					"amount_in_account_currency": amount,
+				}
+			)
+			entry.db_insert()
+		row = self._run().rows[self.customer]
+		self.assertEqual(flt(row[self.month]), 1300)  # the invoice and the gain
+		self.assertEqual(flt(row.credits), -120)  # the loss
+		self.assertEqual(flt(row.total), 1180)
+
 	# --- in the client's favour -----------------------------------------------------------------
 
 	def test_payment_not_allocated_is_an_advance(self):
@@ -231,10 +269,9 @@ class TestCustomerCollectionReport(IntegrationTestCase):
 		credit_note.submit()
 		row = self._run().rows[self.customer]
 		# ERPNext keeps a credit note's amount on the credit note until it is applied to an invoice
-		self.assertEqual(flt(row[self.month]) + flt(row.credits), 750)
+		self.assertEqual(flt(row[self.month]), 1000)
+		self.assertEqual(flt(row.credits), -250)
 		self.assertEqual(flt(row.total), 750)
-		self.assertIn(flt(row.credits), (-250, 0))
-		self.assertEqual(flt(row[self.month]), 1000 if flt(row.credits) else 750)
 
 	def test_total_is_the_receivable_balance_of_the_ledger(self):
 		self._invoice(1000)
@@ -313,6 +350,54 @@ class TestCustomerCollectionReport(IntegrationTestCase):
 		# 1100 delivered, 100 returned: 1000 left, whatever the share of the quantities returned
 		self.assertEqual(flt(self._run().rows[self.customer].to_invoice), 1000)
 
+	def test_partly_invoiced_delivery_note_leaves_the_rest_a_facturer(self):
+		from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
+
+		entry = frappe.get_doc(
+			{
+				"doctype": "Stock Entry",
+				"stock_entry_type": "Material Receipt",
+				"company": self.company,
+				"items": [
+					{"item_code": self.item_code, "t_warehouse": self.warehouse, "qty": 10, "basic_rate": 50}
+				],
+			}
+		).insert()
+		entry.submit()
+		account = frappe.db.get_value(
+			"Account", {"company": self.company, "account_type": "Tax", "is_group": 0}, "name"
+		) or frappe.db.get_value(
+			"Account", {"company": self.company, "root_type": "Liability", "is_group": 0}, "name"
+		)
+		note = frappe.get_doc(
+			{
+				"doctype": "Delivery Note",
+				"company": self.company,
+				"customer": self.customer,
+				"currency": self.currency,
+				"selling_price_list": self.price_list,
+				# a price that includes its VAT: 120 for 100 net
+				"items": [{"item_code": self.item_code, "qty": 10, "rate": 120, "warehouse": self.warehouse}],
+				"taxes": [
+					{
+						"charge_type": "On Net Total",
+						"account_head": account,
+						"description": "TVA",
+						"rate": 20,
+						"included_in_print_rate": 1,
+					}
+				],
+			}
+		).insert()
+		note.submit()
+		self.assertEqual(flt(self._run().rows[self.customer].to_invoice), 1200)
+		invoice = make_sales_invoice(note.name)
+		invoice.items[0].qty = 5
+		invoice.insert()
+		invoice.submit()
+		# half is invoiced: half of 1200 is left, taxes included
+		self.assertEqual(flt(self._run().rows[self.customer].to_invoice), 600)
+
 	# --- filters and restriction ----------------------------------------------------------------
 
 	def test_customer_group_filter(self):
@@ -373,6 +458,105 @@ class TestCustomerCollectionReport(IntegrationTestCase):
 			with as_user(user):
 				# no sales person of their own: no client
 				self.assertEqual(self._run().rows, {})
+
+	def test_a_limited_salesperson_gets_the_clients_of_their_sales_person(self):
+		theirs = self._customer("_Test RC Client B")
+		self._invoice(100)
+		self._invoice(200, customer=theirs)
+		role = "Sales Manager"
+		user = make_user("rc-equipe@example.com", role, case=self)
+		gender = frappe.db.get_value("Gender", {}, "name") or (
+			frappe.get_doc({"doctype": "Gender", "gender": "_Test RC"}).insert(ignore_permissions=True).name
+		)
+		employee = frappe.get_doc(
+			{
+				"doctype": "Employee",
+				"first_name": "rc-equipe",
+				"company": self.company,
+				"gender": gender,
+				"date_of_birth": "1990-01-01",
+				"date_of_joining": "2020-01-01",
+				"status": "Active",
+				"user_id": user,
+			}
+		).insert(ignore_permissions=True)
+		group = frappe.get_doc(
+			{"doctype": "Sales Person", "sales_person_name": "_Test RC Groupe", "is_group": 1}
+		).insert(ignore_permissions=True)
+		person = frappe.get_doc(
+			{
+				"doctype": "Sales Person",
+				"sales_person_name": "_Test RC Vendeur",
+				"parent_sales_person": group.name,
+				"employee": employee.name,
+				"enabled": 1,
+			}
+		).insert(ignore_permissions=True)
+		customer = frappe.get_doc("Customer", theirs)
+		customer.append("sales_team", {"sales_person": person.name, "allocated_percentage": 100})
+		customer.save(ignore_permissions=True)
+		clear_request_cache()
+		with self.change_settings(
+			"Trade Import Settings", {"limiter_commerciaux": 1, "role_commercial_limite": role}
+		):
+			with as_user(user):
+				rows = self._run().rows
+		self.assertEqual(list(rows), [theirs])
+		self.assertEqual(flt(rows[theirs].total), 200)
+
+	def test_a_sales_manager_runs_the_report_from_the_desk(self):
+		"""Through Frappe's own report runner: the roles of the report and the right to report on
+		the DocType the report is attached to."""
+		from frappe.desk.query_report import run
+
+		self._invoice(100)
+		manager = make_user("rc-chef@example.com", "Sales Manager", case=self)
+		seller = make_user("rc-vendeur@example.com", "Sales User", case=self)
+		filters = {"company": self.company, "year": self.year}
+		with as_user(manager):
+			result = run("Customer Collection By Month", filters=filters)
+		customers = [row.get("customer") for row in result["result"] if isinstance(row, dict)]
+		self.assertIn(self.customer, customers)
+		with as_user(seller):
+			self.assertRaises(frappe.PermissionError, run, "Customer Collection By Month", filters=filters)
+
+	def test_company_the_user_may_not_read_is_refused(self):
+		self._invoice(100)
+		user = make_user("rc-autre@example.com", "Sales Manager", case=self)
+		other = frappe.db.get_value("Company", {"name": ("!=", self.company)}, "name")
+		if not other:
+			other = (
+				frappe.get_doc(
+					{
+						"doctype": "Company",
+						"company_name": "_Test RC Autre Société",
+						"abbr": "TRCA",
+						"default_currency": self.currency,
+						"country": frappe.db.get_value("Company", self.company, "country"),
+					}
+				)
+				.insert(ignore_permissions=True)
+				.name
+			)
+		frappe.get_doc(
+			{"doctype": "User Permission", "user": user, "allow": "Company", "for_value": other}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(user=user)
+		with as_user(user):
+			self.assertRaises(frappe.PermissionError, self._run)
+
+	def test_many_clients_are_restricted_without_an_sql_list(self):
+		theirs = self._customer("_Test RC Client B")
+		self._invoice(100)
+		self._invoice(200, customer=theirs)
+		user = make_user("rc-commercial@example.com", "Sales Manager", case=self)
+		frappe.get_doc(
+			{"doctype": "User Permission", "user": user, "allow": "Customer", "for_value": theirs}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(user=user)
+		with patch.object(report, "MAX_SQL_NAMES", 0), as_user(user):
+			rows = self._run().rows
+		self.assertEqual(list(rows), [theirs])
 
 	def test_report_is_not_given_to_every_salesperson(self):
 		roles = {row.role for row in frappe.get_doc("Report", "Customer Collection By Month").roles}

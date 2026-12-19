@@ -51,13 +51,23 @@ frappe.query_reports["Customer Collection By Month"] = {
 			};
 			return `<span class="indicator-pill ${colours[state]}" title="${titles[state]}">${formatted}</span>`;
 		}
-		// the ledger is for the accounting roles: no link that would end on a refusal
+		// The ledger is for the accounting roles, and its closing balance is this total only for
+		// the current year: no link that would end on a refusal or on another figure.
 		const reads_ledger = frappe.user.has_role([
 			"Accounts User",
 			"Accounts Manager",
 			"Auditor",
 		]);
-		if (column.fieldname === "total" && data.customer && reads_ledger) {
+		const this_year =
+			cint(frappe.query_report.get_filter_value("year")) === new Date().getFullYear();
+		const total_row = (row && row.meta && row.meta.isTotalRow) || data.is_total_row;
+		if (
+			column.fieldname === "total" &&
+			data.customer &&
+			reads_ledger &&
+			this_year &&
+			!total_row
+		) {
 			return `<a href="#" class="tic-ledger" data-customer="${encodeURIComponent(
 				data.customer
 			)}">${formatted}</a>`;

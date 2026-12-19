@@ -21,8 +21,14 @@ dated up to the end of the year chosen are taken; later ones are left out of eve
   General Ledger today. For a past year followed by other vouchers it is not a balance at any
   date: it is what is left today on that year's and earlier vouchers.
 - « À facturer »: delivery notes dated up to the end of the year, submitted and not invoiced yet,
-  taxes included. Not in the total: nothing is posted for them. Row by row: the row's net amount,
-  less what was returned, less what is invoiced, with the note's own taxes on top.
+  taxes included. Not in the total: nothing is posted for them. By quantity, row by row, as
+  ERPNext counts them for the credit limit: the row's net amount for the quantity delivered, less
+  returned, less invoiced, with the note's taxes on top in the note's own proportion. So an
+  estimate where the rows of a note bear different tax rates, and a credit note on the price
+  alone does not put an invoiced delivery back here.
+
+Not told apart: an exchange-rate revaluation is in the month of its date when it raises the debt
+and in « Avances et avoirs » when it lowers it; the total is right either way.
 
 What the report cannot know: a cheque or an LCN entered as a payment settles its invoice the day
 it is received, not the day it is cashed, and the columns are by invoice date, not by due date.
@@ -47,6 +53,7 @@ def execute(filters=None):
 	filters = frappe._dict(filters or {})
 	if not filters.get("company"):
 		frappe.throw(_("Choisissez une société."))
+	frappe.has_permission("Company", "read", doc=filters.company, throw=True)
 	year = cint(filters.get("year")) or getdate(nowdate()).year
 	if not 1900 <= year <= 2200:
 		frappe.throw(_("Année invalide : {0}").format(year))
@@ -158,6 +165,7 @@ def voucher_balances(company: str, year_start, year_end, customers: set[str] | N
 			ple.against_voucher_no,
 			posting_date.as_("posting_date"),
 			Sum(Case().when(own, 1).else_(0)).as_("own_rows"),
+			Sum(Case().when(own, ple.amount).else_(0)).as_("own_total"),
 			# what the voucher itself charged: a payment made on the invoice (cash sale, write-off)
 			# is also one of its own rows, and is not a charge
 			Sum(Case().when(own & (ple.amount > 0), ple.amount).else_(0)).as_("amount"),
@@ -177,28 +185,46 @@ def voucher_balances(company: str, year_start, year_end, customers: set[str] | N
 	for row in rows:
 		if not row.own_rows:
 			row.amount = max(flt(row.outstanding), 0.0)
+		elif row.against_voucher_type == "Payment Entry":
+			# a payment charges the client only when it is a refund. With advances in a separate
+			# party account, applying an advance also debits the payment itself: not a charge.
+			row.amount = max(flt(row.own_total), 0.0)
 	return rows
 
 
 def to_invoice_by_customer(company: str, year_end, customers: set[str] | None) -> dict[str, float]:
-	"""Delivery notes not invoiced yet, taxes included, row by row."""
+	"""Delivery notes not invoiced yet, taxes included, by quantity and row by row."""
 	if customers is not None and not customers:
 		return {}
 	note = frappe.qb.DocType("Delivery Note")
 	item = frappe.qb.DocType("Delivery Note Item")
+	invoice = frappe.qb.DocType("Sales Invoice")
+	invoice_item = frappe.qb.DocType("Sales Invoice Item")
+	invoiced = (
+		frappe.qb.from_(invoice_item)
+		.join(invoice)
+		.on(invoice.name == invoice_item.parent)
+		.select(invoice_item.dn_detail, Sum(invoice_item.stock_qty).as_("stock_qty"))
+		.where(invoice.docstatus == 1)
+		.where(invoice.company == company)
+		.where(invoice.is_return == 0)
+		.where(invoice_item.dn_detail.isnotnull())
+		.groupby(invoice_item.dn_detail)
+	).as_("invoiced")
 	query = (
 		frappe.qb.from_(note)
 		.join(item)
 		.on(item.parent == note.name)
+		.left_join(invoiced)
+		.on(invoiced.dn_detail == item.name)
 		.select(
 			note.customer,
-			note.conversion_rate,
 			note.base_net_total,
 			note.base_grand_total,
 			item.base_net_amount,
 			item.stock_qty,
 			item.returned_qty,
-			item.billed_amt,
+			invoiced.stock_qty.as_("invoiced_qty"),
 		)
 		.where(note.docstatus == 1)
 		.where(note.company == company)
@@ -211,12 +237,13 @@ def to_invoice_by_customer(company: str, year_end, customers: set[str] | None) -
 	for row in _restrict(query, note.customer, customers).run(as_dict=True):
 		if customers is not None and row.customer not in customers:
 			continue
-		kept = 1 - flt(row.returned_qty) / flt(row.stock_qty) if flt(row.stock_qty) else 1
-		left = flt(row.base_net_amount) * kept - flt(row.billed_amt) * flt(row.conversion_rate or 1)
-		if left <= 0:
+		delivered = flt(row.stock_qty)
+		left = delivered - flt(row.returned_qty) - flt(row.invoiced_qty)
+		if delivered <= 0 or left <= 0:
 			continue
 		with_taxes = flt(row.base_grand_total) / flt(row.base_net_total) if flt(row.base_net_total) else 1
-		totals[row.customer] = totals.get(row.customer, 0.0) + left * with_taxes
+		amount = flt(row.base_net_amount) * left / delivered * with_taxes
+		totals[row.customer] = totals.get(row.customer, 0.0) + amount
 	return totals
 
 
