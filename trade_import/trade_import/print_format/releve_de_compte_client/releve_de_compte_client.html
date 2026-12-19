@@ -1,0 +1,172 @@
+{#- Relevé de compte client (CHW-390): the client's ledger for a period, in French.
+    For « Process Statement Of Accounts » on the report General Ledger, and for the « Relevé de
+    compte » button of the client form (trade_import.customer_statement). Layout only: the rows are
+    ERPNext's General Ledger rows (opening, entries, total, closing), the ageing its receivable
+    summary. Text from records is escaped (| e). Logical CSS properties (inline-start/end, start,
+    end), so the page follows the direction of the language (Arabic, RTL), each after its plain
+    left/right form or in an @supports block: ERPNext makes the PDFs of a statement batch with
+    wkhtmltopdf, whose old WebKit knows neither them nor flex. The header is a table for the same
+    reason. -#}
+{%- set currency = filters.presentation_currency -%}
+{%- set customer = filters.party[0] if filters.party else "" -%}
+{%- set customer_name = (filters.party_name[0] if filters.party_name else "") or customer -%}
+{%- set meta = frappe.get_meta("Customer") -%}
+{#- General Ledger's own rows, by position: it names them in the user's language, so the name
+    proves nothing. First the opening balance, then the entries, the period's total, the closing.
+    The balance is counted here from the opening one: categorised by voucher, General Ledger adds
+    rows between the entries (left out) and starts its own balance again at each voucher. -#}
+{%- set running = namespace(balance=(data[0].balance or 0) if data else 0) -%}
+{%- macro money(value) -%}{{ frappe.utils.fmt_money(value or 0, currency=currency) }}{%- endmacro -%}
+{%- macro piece(row) -%}
+	{%- if row.voucher_type == "Sales Invoice" -%}
+		{{ _("Avoir") if (row.credit or 0) > 0 and not (row.debit or 0) > 0 else _("Facture") }}
+	{%- elif row.voucher_type == "Payment Entry" -%}
+		{{ _("Règlement") if (row.credit or 0) > 0 else _("Remboursement") }}
+	{%- elif row.voucher_type == "Journal Entry" -%}
+		{{ _("Écriture") }}
+	{%- else -%}
+		{{ _(row.voucher_type or "") }}
+	{%- endif -%}
+{%- endmacro -%}
+<style>
+	.tic-releve { font-family: "Inter", "Helvetica Neue", Arial, sans-serif; font-size: 9pt; color: #1f2328; line-height: 1.4; }
+	.tic-releve * { box-sizing: border-box; }
+	.tic-releve .tic-head { width: 100%; margin-bottom: 5mm; }
+	.tic-releve h1 { margin: 0; font-size: 16pt; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; }
+	.tic-releve .tic-muted { color: #667085; }
+	.tic-releve .tic-label { font-size: 7pt; letter-spacing: 0.08em; text-transform: uppercase; color: #667085; }
+	.tic-releve .tic-client { min-width: 80mm; border: 0.3mm solid #d0d5dd; border-left: 1.2mm solid #1f2328; border-radius: 1.5mm; padding: 3mm 4mm; }
+	.tic-releve .tic-client-name { font-size: 10.5pt; font-weight: 700; margin: 0.8mm 0; }
+	.tic-releve table { width: 100%; border-collapse: collapse; }
+	.tic-releve thead { display: table-header-group; }
+	.tic-releve tr { break-inside: avoid; page-break-inside: avoid; }
+	.tic-releve th { text-align: left; text-align: start; font-size: 7.5pt; letter-spacing: 0.04em; text-transform: uppercase; padding: 1.8mm 2mm; border-bottom: 0.5mm solid #1f2328; }
+	.tic-releve td { padding: 1.5mm 2mm; border-bottom: 0.2mm solid #e4e7ec; vertical-align: top; }
+	.tic-releve .tic-num { text-align: right; text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+	.tic-releve .tic-summary td { background: #f5f6f8; font-weight: 600; }
+	.tic-releve .tic-closing td { border-top: 0.5mm solid #1f2328; border-bottom: 0; font-size: 10pt; font-weight: 700; }
+	.tic-releve .tic-note { margin-top: 2mm; }
+	.tic-releve .tic-ageing { margin-top: 7mm; break-inside: avoid; page-break-inside: avoid; }
+	.tic-releve .tic-ageing th, .tic-releve .tic-ageing td { text-align: right; text-align: end; }
+	.tic-releve .tic-head td { padding: 0; border: 0; vertical-align: top; }
+	.tic-releve .tic-head td.tic-client-cell { width: 88mm; padding-left: 8mm; }
+	/* Where logical properties exist, they replace the left-hand ones above, so that a right-to-left
+	   page does not get both sides. Old WebKit skips the whole block. */
+	@supports (border-inline-start: 0) {
+		.tic-releve .tic-client { border-left: 0.3mm solid #d0d5dd; border-inline-start: 1.2mm solid #1f2328; }
+		.tic-releve .tic-head td.tic-client-cell { padding-left: 0; padding-inline-start: 8mm; }
+	}
+	.tic-releve .tic-terms { margin-top: 6mm; }
+</style>
+<div class="tic-releve">
+	<div id="header-html" class="hidden-pdf">
+		{% if letter_head and letter_head.content %}
+		<div class="letter-head">{{ letter_head.content }}</div>
+		{% endif %}
+	</div>
+	<div id="footer-html" class="visible-pdf">
+		{% if letter_head and letter_head.footer %}
+		<div class="letter-head-footer">{{ letter_head.footer }}</div>
+		{% endif %}
+	</div>
+
+	<table class="tic-head"><tr>
+		<td>
+			<h1>{{ _("Relevé de compte") }}</h1>
+			<p>{{ _("Du {0} au {1}").format(frappe.format(filters.from_date, "Date"), frappe.format(filters.to_date, "Date")) }}</p>
+			<p class="tic-muted">
+				{{ _("Édité le {0}").format(frappe.format(frappe.utils.nowdate(), "Date")) }}
+				{%- if currency %} · {{ _("Montants en {0}").format(currency | e) }}{% endif %}
+			</p>
+		</td>
+		<td class="tic-client-cell"><div class="tic-client">
+			<div class="tic-label">{{ _("Client") }}</div>
+			<div class="tic-client-name">{{ customer_name | e }}</div>
+			{% if customer_name != customer %}<div class="tic-muted">{{ customer | e }}</div>{% endif %}
+			{%- for fieldname in ("ice", "tax_id") -%}
+				{%- if customer and meta.has_field(fieldname) -%}
+					{%- set value = frappe.db.get_value("Customer", customer, fieldname) -%}
+					{%- if value %}<div>{{ _(meta.get_label(fieldname)) | e }} : {{ value | e }}</div>{% endif -%}
+				{%- endif -%}
+			{%- endfor %}
+		</div></td>
+	</tr></table>
+
+	<table>
+		<thead>
+			<tr>
+				<th style="width: 14%">{{ _("Date") }}</th>
+				<th style="width: 13%">{{ _("Pièce") }}</th>
+				<th>{{ _("Référence") }}</th>
+				<th class="tic-num" style="width: 15%">{{ _("Débit") }}</th>
+				<th class="tic-num" style="width: 15%">{{ _("Crédit") }}</th>
+				<th class="tic-num" style="width: 16%">{{ _("Solde") }}</th>
+			</tr>
+		</thead>
+		<tbody>
+		{% for row in data %}
+			{% if row.posting_date %}
+			{%- set running.balance = frappe.utils.flt(running.balance + (row.debit or 0) - (row.credit or 0), 9) -%}
+			<tr>
+				<td style="white-space: nowrap">{{ frappe.format(row.posting_date, "Date") }}</td>
+				<td>{{ piece(row) }}</td>
+				<td>
+					{{ (row.voucher_no or "") | e }}
+					{%- if filters.show_remarks and row.remarks %}<div class="tic-muted">{{ row.remarks | e }}</div>{% endif %}
+				</td>
+				<td class="tic-num">{{ money(row.debit) if row.debit else "" }}</td>
+				<td class="tic-num">{{ money(row.credit) if row.credit else "" }}</td>
+				<td class="tic-num">{{ money(running.balance) }}</td>
+			</tr>
+			{% elif loop.first or loop.revindex <= 2 %}
+			{%- set total = loop.revindex == 2 and not loop.first -%}
+			<tr class="tic-summary{{ ' tic-closing' if loop.last else '' }}">
+				<td colspan="3">
+					{%- if loop.last %}{{ _("Solde à la fin de la période") }}
+					{%- elif total %}{{ _("Total de la période") }}
+					{%- else %}{{ _("Solde au début de la période") }}{% endif -%}
+				</td>
+				<td class="tic-num">{{ money(row.debit) if total else "" }}</td>
+				<td class="tic-num">{{ money(row.credit) if total else "" }}</td>
+				<td class="tic-num">{{ "" if total else money(running.balance) }}</td>
+			</tr>
+			{% endif %}
+		{% endfor %}
+		</tbody>
+	</table>
+	<p class="tic-muted tic-note">
+		{{ _("Un solde positif est le montant que vous nous devez ; un solde négatif est un montant en votre faveur.") }}
+	</p>
+
+	{% if ageing %}
+	<div class="tic-ageing">
+		<div class="tic-label">
+			{{ _("Ancienneté du solde au {0}").format(frappe.format(filters.to_date, "Date")) }}
+		</div>
+		<table>
+			<thead>
+				<tr>
+					<th>{{ _("0 à 30 jours") }}</th>
+					<th>{{ _("31 à 60 jours") }}</th>
+					<th>{{ _("61 à 90 jours") }}</th>
+					<th>{{ _("91 à 120 jours") }}</th>
+					<th>{{ _("Plus de 120 jours") }}</th>
+				</tr>
+			</thead>
+			<tbody>
+				<tr>
+					<td class="tic-num">{{ money(ageing.range1) }}</td>
+					<td class="tic-num">{{ money(ageing.range2) }}</td>
+					<td class="tic-num">{{ money(ageing.range3) }}</td>
+					<td class="tic-num">{{ money(ageing.range4) }}</td>
+					<td class="tic-num">{{ money(ageing.range5) }}</td>
+				</tr>
+			</tbody>
+		</table>
+	</div>
+	{% endif %}
+
+	{% if terms_and_conditions %}
+	<div class="tic-terms">{{ terms_and_conditions }}</div>
+	{% endif %}
+</div>

@@ -138,13 +138,18 @@ fixtures = [
 # prices from the client form, the end date of a client price.
 # Periodic invoicing (trade_import.periodic_invoicing): « Facturer les BL » on the client form and,
 # for every « Périodique » client at once, on the list of sales invoices.
+# Client statement (trade_import.customer_statement): « Relevé de compte » on the client form.
 doctype_js = {
 	"Quotation": "public/js/prix_standard.js",
 	"Sales Order": "public/js/prix_standard.js",
 	"Delivery Note": "public/js/prix_standard.js",
 	# and « Update stock », which follows the delivery note rule
 	"Sales Invoice": ["public/js/prix_standard.js", "public/js/sales_invoice.js"],
-	"Customer": ["public/js/customer_prices.js", "public/js/customer_periodic_invoicing.js"],
+	"Customer": [
+		"public/js/customer_prices.js",
+		"public/js/customer_periodic_invoicing.js",
+		"public/js/customer_statement.js",
+	],
 	"Item Price": "public/js/item_price.js",
 }
 # The sales invoice form reads the delivery note rule at each page load
@@ -193,7 +198,7 @@ doctype_list_js = {"Sales Invoice": "public/js/sales_invoice_list.js"}
 # ------------
 
 # before_install = "trade_import.install.before_install"
-# after_install = "trade_import.install.after_install"
+after_install = "trade_import.customer_statement.sync_print_format_html"
 
 # Uninstallation
 # ------------
@@ -472,7 +477,11 @@ override_doctype_dashboards = {
 # auto_cancel_exempted_doctypes = ["Auto Repeat"]
 
 # Warn when another app's override of a guarded method takes precedence over trade_import's.
-after_migrate = ["trade_import.cost_confidentiality.warn_if_overridden_elsewhere"]
+after_migrate = [
+	"trade_import.cost_confidentiality.warn_if_overridden_elsewhere",
+	# the statement's layout file into its Print Format record (trade_import.customer_statement)
+	"trade_import.customer_statement.sync_print_format_html",
+]
 
 # Ignore links to specified DocTypes when deleting documents
 # -----------------------------------------------------------
