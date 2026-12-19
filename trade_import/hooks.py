@@ -138,10 +138,14 @@ doctype_js = {
 	"Quotation": "public/js/prix_standard.js",
 	"Sales Order": "public/js/prix_standard.js",
 	"Delivery Note": "public/js/prix_standard.js",
-	"Sales Invoice": "public/js/prix_standard.js",
+	# and « Update stock », which follows the delivery note rule
+	"Sales Invoice": ["public/js/prix_standard.js", "public/js/sales_invoice.js"],
 	"Customer": "public/js/customer_prices.js",
 	"Item Price": "public/js/item_price.js",
 }
+# The sales invoice form reads the delivery note rule at each page load
+# (stock_comptable.extend_bootinfo).
+extend_bootinfo = "trade_import.stock_comptable.extend_bootinfo"
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_kanban_js = {"doctype" : "public/js/doctype_kanban.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
@@ -319,6 +323,7 @@ doc_events = {
 	},
 	"Delivery Note": {
 		"validate": "trade_import.client_prices.set_prix_standard",
+		"before_cancel": "trade_import.stock_comptable.before_cancel_delivery_note",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
 	},
 	"Purchase Receipt": {

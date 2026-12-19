@@ -245,15 +245,23 @@ def validate_sales_invoice(doc, method=None) -> None:
 
 	if not is_delivery_note_required():
 		return
-	if cint(doc.is_return) or cint(doc.is_debit_note):
+	if cint(doc.is_debit_note):
 		return
-
-	if cint(doc.update_stock):
+	# Goods leave through a delivery note and come back through its return: an invoice or a credit
+	# note that updated the stock as well would move them twice. A credit note for an invoice that
+	# moved the stock itself (made before the rule, or a POS invoice) brings it back the same way,
+	# as ERPNext requires.
+	if cint(doc.update_stock) and not _returns_stock_of_its_invoice(doc):
 		frappe.throw(
 			_(
-				"La mise à jour directe du stock sur facture est interdite lorsque le bon de livraison est obligatoire."
+				"La mise à jour du stock sur une facture ou un avoir est interdite lorsque le bon de "
+				"livraison est obligatoire : les marchandises sortent par un bon de livraison et "
+				"reviennent par son retour. Décochez « Mettre à jour le stock »."
 			)
 		)
+	if cint(doc.is_return):
+		_validate_credit_note_from_returned_goods(doc)
+		return
 
 	for row in doc.get("items") or []:
 		if not _is_stock_item(row.item_code):
@@ -269,6 +277,166 @@ def validate_sales_invoice(doc, method=None) -> None:
 			frappe.throw(
 				_("Ligne {0} : le bon de livraison {1} doit être validé.").format(row.idx, row.delivery_note)
 			)
+
+
+def _validate_credit_note_from_returned_goods(doc) -> None:
+	"""Goods come back through a delivery note return, then the credit note is made from the
+	invoice (« Return / Credit Note »): it names the invoice it corrects (printed on the avoir), and
+	ERPNext holds its quantities and prices to what was invoiced. A stock article is credited only
+	for the quantity of its delivery note line that a submitted return brought back, so the Stock
+	Comptable never goes up for goods the real stock did not get back. A credit note made by hand
+	or from the delivery note return names no invoice: refused. A discount, or goods the client
+	keeps, is credited on a non-stock article.
+
+	A credit note for an invoice that moved the stock itself brings the goods back the same way
+	(« Update stock » ticked), there being no delivery note to return."""
+	stock_rows = [row for row in doc.get("items") or [] if _is_stock_item(row.item_code)]
+	if not stock_rows:
+		return
+	if _returns_stock_of_its_invoice(doc):
+		if not cint(doc.update_stock):
+			frappe.throw(
+				_(
+					"La facture {0} a mis à jour le stock elle-même : son avoir remet la marchandise "
+					"en stock de la même façon. Cochez « Mettre à jour le stock », ou créditez une "
+					"remise sur un article hors stock."
+				).format(doc.return_against),
+				title=_("Retour de marchandise requis"),
+			)
+		return
+	if not doc.get("return_against"):
+		frappe.throw(
+			_(
+				"Un avoir pour un article en stock se fait depuis la facture (Retour / Note de crédit), "
+				"une fois la marchandise revenue par un bon de livraison de retour : il cite ainsi la "
+				"facture d'origine. Une remise, ou une marchandise que le client garde, se fait par un "
+				"avoir sur un article hors stock."
+			),
+			title=_("Retour de marchandise requis"),
+		)
+
+	precision = _qty_precision()
+	asked: dict[str, float] = {}
+	for row in stock_rows:
+		if not row.get("dn_detail"):
+			frappe.throw(
+				_("Ligne {0} : l'article {1} n'a pas de ligne de bon de livraison à retourner.").format(
+					row.idx, row.item_code
+				),
+				title=_("Retour de marchandise requis"),
+			)
+		if doc.get("_action") == "submit":
+			# two credit notes submitted at once wait for each other on the delivery note line
+			frappe.db.get_value("Delivery Note Item", row.dn_detail, "name", for_update=True)
+		asked[row.dn_detail] = asked.get(row.dn_detail, 0) + abs(flt(row.stock_qty or row.qty))
+		creditable, credited = _credit_balance(row.dn_detail, exclude_credit_note=doc.name)
+		available = creditable - credited
+		if flt(asked[row.dn_detail], precision) > flt(available, precision):
+			frappe.throw(
+				_(
+					"Ligne {0} : {1} {2} à créditer, mais {3} seulement est revenu par un bon de "
+					"livraison de retour après avoir été facturé, et n'a pas encore d'avoir. Faites "
+					"d'abord le retour de la marchandise depuis le bon de livraison {4}."
+				).format(
+					row.idx,
+					flt(asked[row.dn_detail], precision),
+					row.item_code,
+					flt(max(available, 0), precision),
+					row.get("delivery_note") or "",
+				),
+				title=_("Retour de marchandise requis"),
+			)
+		# the goods are back where the return put them: the Stock Comptable follows
+		warehouses = _return_warehouses(row.dn_detail)
+		if len(warehouses) > 1:
+			frappe.throw(
+				_(
+					"Ligne {0} : les retours de l'article {1} sont arrivés dans plusieurs entrepôts "
+					"({2}) ; un avoir ne remet la marchandise que dans un seul."
+				).format(row.idx, row.item_code, ", ".join(warehouses)),
+				title=_("Retour de marchandise requis"),
+			)
+		if warehouses:
+			row.warehouse = warehouses[0]
+
+
+def _credit_balance(
+	dn_detail: str, exclude_credit_note: str | None = None, exclude_return: str | None = None
+) -> tuple[float, float]:
+	"""(creditable, credited) stock quantities of a delivery note line. Returns use up first what
+	was delivered and not invoiced, as ERPNext invoices only the rest: only returned units that had
+	been invoiced can be credited. Credited: on other submitted credit notes."""
+	delivered = abs(flt(frappe.db.get_value("Delivery Note Item", dn_detail, "stock_qty")))
+	returned = _line_qty("Delivery Note", dn_detail, is_return=1, exclude=exclude_return)
+	invoiced = _line_qty("Sales Invoice", dn_detail, is_return=0)
+	credited = _line_qty("Sales Invoice", dn_detail, is_return=1, exclude=exclude_credit_note)
+	return max(0.0, returned - max(0.0, delivered - invoiced)), credited
+
+
+def _line_qty(doctype: str, dn_detail: str, is_return: int, exclude: str | None = None) -> float:
+	"""Stock quantity of the submitted `doctype` rows (returns or not) pointing at a delivery note line."""
+	child, parent = frappe.qb.DocType(f"{doctype} Item"), frappe.qb.DocType(doctype)
+	query = (
+		frappe.qb.from_(child)
+		.join(parent)
+		.on(parent.name == child.parent)
+		.select(child.stock_qty)
+		.where(child.dn_detail == dn_detail)
+		.where(parent.is_return == is_return)
+		.where(parent.docstatus == 1)
+	)
+	if exclude:
+		query = query.where(parent.name != exclude)
+	return sum(abs(flt(qty)) for qty in query.run(pluck=True))
+
+
+def _return_warehouses(dn_detail: str) -> list[str]:
+	child, parent = frappe.qb.DocType("Delivery Note Item"), frappe.qb.DocType("Delivery Note")
+	rows = (
+		frappe.qb.from_(child)
+		.join(parent)
+		.on(parent.name == child.parent)
+		.select(child.warehouse)
+		.where(child.dn_detail == dn_detail)
+		.where(parent.is_return == 1)
+		.where(parent.docstatus == 1)
+	).run(pluck=True)
+	return sorted({warehouse for warehouse in rows if warehouse})
+
+
+def before_cancel_delivery_note(doc, method=None) -> None:
+	"""A delivery note return whose goods a credit note put back in the Stock Comptable is not
+	cancelled first: the real stock would drop again while the Stock Comptable stayed up."""
+	if not cint(doc.is_return) or not is_delivery_note_required():
+		return
+	precision = _qty_precision()
+	for row in doc.get("items") or []:
+		if not row.get("dn_detail"):
+			continue
+		creditable, credited = _credit_balance(row.dn_detail, exclude_return=doc.name)
+		if flt(credited, precision) > flt(creditable, precision):
+			frappe.throw(
+				_(
+					"Ligne {0} : un avoir a déjà remis l'article {1} de ce retour dans le stock "
+					"comptable. Annulez d'abord l'avoir."
+				).format(row.idx, row.item_code),
+				title=_("Avoir à annuler d'abord"),
+			)
+
+
+def _returns_stock_of_its_invoice(doc) -> bool:
+	return bool(
+		cint(doc.is_return)
+		and doc.get("return_against")
+		and cint(frappe.db.get_value("Sales Invoice", doc.return_against, "update_stock"))
+	)
+
+
+def extend_bootinfo(bootinfo) -> None:
+	"""The switch the sales invoice form follows (public/js/sales_invoice.js). Run on every page
+	load, not only when the session's boot is cached, so a change of setting reaches the form at the
+	next page load."""
+	bootinfo.trade_import_invoice_stock = {"delivery_note_required": is_delivery_note_required()}
 
 
 def _no_warehouse_error(row, item_code: str) -> None:
