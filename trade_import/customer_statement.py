@@ -54,8 +54,8 @@ def sync_print_format_html() -> None:
 		"releve_de_compte_client",
 		"releve_de_compte_client.html",
 	)
-	with open(path, encoding="utf-8") as file:
-		html = file.read()
+	# a fixed path inside this app, read with Frappe's own reader
+	html = frappe.read_file(path, raise_not_found=True)
 	if frappe.db.get_value("Print Format", PRINT_FORMAT, "html") != html:
 		frappe.db.set_value("Print Format", PRINT_FORMAT, "html", html, update_modified=False)
 		frappe.clear_document_cache("Print Format", PRINT_FORMAT)
