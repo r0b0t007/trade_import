@@ -48,7 +48,16 @@
 		// the batch is a background job: its result comes back to the user who started it
 		frappe.realtime.off(BATCH_EVENT);
 		frappe.realtime.on(BATCH_EVENT, (data) => {
-			show_result(data.results || []);
+			if (data.failed) {
+				frappe.msgprint({
+					title: __("Facturation périodique"),
+					indicator: "red",
+					message: __(
+						"La facturation s'est arrêtée sur une erreur. Relancez-la : les bons de livraison déjà en brouillon seront laissés de côté."
+					),
+				});
+			}
+			if (!data.failed || (data.results || []).length) show_result(data.results || []);
 			listview.refresh();
 		});
 		listview.page.add_menu_item(__("Facturer les BL des clients périodiques"), () => {
@@ -91,7 +100,7 @@
 							if (!answer.queued) {
 								frappe.msgprint(
 									__(
-										"Une facturation périodique de cette société est déjà en cours."
+										"Une facturation périodique de cette société est déjà en cours, toutes périodes confondues."
 									)
 								);
 								return;

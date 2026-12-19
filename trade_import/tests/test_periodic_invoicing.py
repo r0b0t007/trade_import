@@ -421,6 +421,72 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 		self.assertEqual(flt(invoice.taxes[0].tax_amount), 50)
 		self.assertEqual(flt(invoice.grand_total), 1050)
 
+	def test_fixed_charge_given_back_by_a_credit_note_is_charged_again(self):
+		from erpnext.accounts.doctype.sales_invoice.sales_invoice import (
+			make_sales_return as make_credit_note,
+		)
+
+		started = self._deliver_with(10, taxes=[self._transport(50)])
+		partial = make_sales_invoice(started.name)
+		partial.items[0].qty = 3
+		partial.flags.periodic_invoicing = True
+		partial.insert()
+		partial.submit()
+		credit_note = make_credit_note(partial.name)
+		credit_note.insert()
+		credit_note.submit()
+		self.assertEqual(flt(credit_note.grand_total), -350)  # the goods and the transport
+
+		invoice = frappe.get_doc("Sales Invoice", self._invoice().invoices[0])
+		self.assertEqual(flt(invoice.taxes[0].tax_amount), 50)
+
+	def test_each_fixed_charge_is_followed_on_its_own(self):
+		packaging = {**self._transport(20), "description": "Emballage"}
+		packaging["account_head"] = frappe.db.get_value(
+			"Account", {"company": self.company, "root_type": "Expense", "is_group": 0}, "name"
+		)
+		started = self._deliver_with(10, taxes=[self._transport(50), packaging])
+		partial = make_sales_invoice(started.name)
+		partial.items[0].qty = 3
+		partial.taxes[0].tax_amount = 0  # the first invoice took the packaging, not the transport
+		partial.flags.periodic_invoicing = True
+		partial.insert()
+		partial.submit()
+		self.assertEqual(flt(partial.grand_total), 320)
+
+		invoice = frappe.get_doc("Sales Invoice", self._invoice().invoices[0])
+		# the transport is still due; the packaging, invoiced, is off the invoice
+		self.assertEqual(
+			[(tax.idx, tax.description, flt(tax.tax_amount)) for tax in invoice.taxes],
+			[(1, "Transport", 50)],
+		)
+		self.assertEqual(flt(invoice.grand_total), 750)
+
+	def test_a_wait_or_a_refused_read_asks_to_try_again(self):
+		self._deliver(4)
+		for error in (frappe.QueryTimeoutError, frappe.QueryDeadlockError):
+			with patch.object(periodic_invoicing, "_lock_customer", side_effect=error):
+				with self.assertRaises(frappe.ValidationError) as refused:
+					self._invoice()
+			self.assertIn("Réessayez", str(refused.exception))
+		# and in the batch it is one client's refusal, not the end of the job
+		with patch.object(periodic_invoicing, "_lock_customer", side_effect=frappe.QueryDeadlockError):
+			results = periodic_invoicing.run_periodic_invoices(company=self.company)
+		ours = [result for result in results if result.customer == self.customer]
+		self.assertIn("Réessayez", ours[0].error)
+
+	def test_a_batch_that_breaks_tells_who_started_it(self):
+		self._deliver(4)
+		with patch.object(periodic_invoicing, "_invoice_customer", side_effect=RuntimeError("panne")):
+			self.assertRaises(
+				RuntimeError,
+				periodic_invoicing.run_periodic_invoices,
+				company=self.company,
+				notify="Administrator",
+			)
+		notification = frappe.get_last_doc("Notification Log", {"for_user": "Administrator"})
+		self.assertEqual(notification.subject, "Facturation périodique interrompue")
+
 	def test_delivery_notes_of_different_projects_or_shipping_rules_do_not_share_an_invoice(self):
 		rows = [
 			frappe._dict(name="A", currency="MAD", conversion_rate=1, project="P1"),

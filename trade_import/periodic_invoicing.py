@@ -15,17 +15,19 @@ What goes on the invoice:
   delivery note's) and same shipping rule;
 - a fixed charge (an « Actual » tax row, such as a transport amount per delivery) is added up:
   three notes with 50 of transport each give one invoice with 150. ERPNext alone would keep the
-  last note's 50. A note whose fixed charge is already on a submitted invoice (its first, partial
-  invoice carries the whole charge) is left out of the sum. A credit note does not put the charge
-  back: whether it gives the transport back is decided on the credit note. The invoice keeps no
-  shipping rule, which would work the charge out again for one delivery;
+  last note's 50. A charge of a note that is already invoiced is left out of the sum: the note's
+  first, partial invoice carries the whole charge. "Already invoiced" is read charge by charge
+  (account and cost centre) from the submitted invoices and credit notes of the note: a charge
+  that a credit note gave back in full is charged again, and so is one the first invoice left
+  out. The invoice keeps no shipping rule, which would work the charge out again for one delivery;
 - a delivery note with a fixed discount amount gets an invoice of its own: the amount cannot be
   spread over the other notes;
 - the other header fields (price list, cost centre, addresses, sales partner, payment terms) are
   those of the last delivery note of the invoice, as when ERPNext's « Get Items From » adds
   several notes to an invoice;
 - the invoice date is the one asked for (today by default), never before the last delivery note of
-  the invoice, and the due date is counted from it;
+  the invoice when the draft is made, and the due date is counted from it. The date of a draft
+  can still be changed by hand afterwards, as on any invoice;
 - a delivery note already on a draft invoice is left out and reported, so running the action twice
   does not invoice it twice;
 - the remarks of the invoice list each delivery note with its date.
@@ -39,9 +41,11 @@ their screen and as a notification. A
 client whose invoice is refused (a validation of ERPNext or of another app, a permission) is
 reported and does not stop the others.
 
-Two runs at the same moment: the client's row is locked for the time of its invoices, and the
-drafts are looked up with a locking read, which sees what another run has just committed. The
-second run waits, then finds the first one's drafts and leaves those delivery notes out.
+Two runs at the same moment: each client is invoiced in a transaction of its own, which begins by
+locking the client's row. The second run waits there, then reads what the first one committed,
+finds its drafts and leaves those delivery notes out. The batch commits after each client, so it
+never holds more than one client's locks and a failure costs one client's drafts, not all of them.
+When the wait is too long, or the database refuses the read, the user is told to try again.
 
 A hand-made invoice from a delivery note of a « Périodique » client gets a warning when it leaves
 other delivery notes of the client uninvoiced. It never blocks: the same client can be invoiced
@@ -62,6 +66,8 @@ PERIOD_FIELD = "periode_facturation"
 PERIODIC = "Périodique"
 BATCH_EVENT = "trade_import_periodic_invoices"
 BATCH_TIMEOUT = 3600
+# the wait on another run was too long, or the database refused a read of rows it changed
+BUSY = (frappe.QueryTimeoutError, frappe.QueryDeadlockError)
 
 
 def is_periodic(customer: str | None) -> bool:
@@ -238,49 +244,52 @@ def _group_keys(delivery_notes: list[frappe._dict]) -> dict[str, tuple]:
 	return keys
 
 
-def _notes_with_charge_invoiced(delivery_notes: list[str]) -> set[str]:
-	"""The delivery notes with a row on a submitted invoice (not a credit note) that carries a
-	fixed charge: their own charge went on that invoice."""
+def _charges_invoiced(delivery_notes: list[str]) -> set[tuple]:
+	"""(delivery note, account, cost centre) of the fixed charges already invoiced: the submitted
+	invoices that hold a row of the note carry that charge, and their credit notes did not give all
+	of it back."""
 	if not delivery_notes:
 		return set()
 	invoice = frappe.qb.DocType("Sales Invoice")
 	invoice_item = frappe.qb.DocType("Sales Invoice Item")
 	tax = frappe.qb.DocType("Sales Taxes and Charges")
-	return set(
+	rows = (
 		frappe.qb.from_(invoice_item)
 		.join(invoice)
 		.on(invoice.name == invoice_item.parent)
 		.join(tax)
 		.on((tax.parent == invoice.name) & (tax.parenttype == "Sales Invoice"))
-		.select(invoice_item.delivery_note)
+		.select(invoice_item.delivery_note, tax.name, tax.account_head, tax.cost_center, tax.tax_amount)
 		.distinct()
 		.where(invoice.docstatus == 1)
-		.where(invoice.is_return == 0)
 		.where(invoice_item.delivery_note.isin(delivery_notes))
 		.where(tax.charge_type == "Actual")
-		.where(tax.tax_amount != 0)
-		.run(pluck=True)
+		.run(as_dict=True)
 	)
+	net: dict[tuple, float] = {}
+	for row in rows:
+		key = (row.delivery_note, row.account_head, row.cost_center or "")
+		net[key] = net.get(key, 0.0) + flt(row.tax_amount)  # a credit note's amount is negative
+	return {key for key, amount in net.items() if abs(amount) >= 0.005}
 
 
 def _add_up_fixed_charges(invoice, delivery_notes: list[frappe._dict]) -> None:
 	"""The invoice has the tax rows of the last note mapped. Its fixed charges become the sum of
 	those of every note of the invoice (same rows in the same order, by `_group_keys`), less the
-	notes whose charge is already invoiced. A charge that comes to nothing is taken off the invoice
-	when no other row is worked out from a row's place."""
+	charges already invoiced. A charge that comes to nothing is taken off the invoice when no
+	other row is worked out from a row's place."""
 	rows = [tax for tax in invoice.get("taxes") or [] if tax.charge_type == "Actual"]
 	if not rows:
 		return
 	names = [row.name for row in delivery_notes]
-	charged = _notes_with_charge_invoiced(names)
-	to_charge = [name for name in names if name not in charged]
+	invoiced = _charges_invoiced(names)
 	totals: dict[int, float] = {}
-	if to_charge:
-		for tax in frappe.get_all(
-			"Sales Taxes and Charges",
-			filters={"parenttype": "Delivery Note", "parent": ("in", to_charge), "charge_type": "Actual"},
-			fields=["idx", "tax_amount"],
-		):
+	for tax in frappe.get_all(
+		"Sales Taxes and Charges",
+		filters={"parenttype": "Delivery Note", "parent": ("in", names), "charge_type": "Actual"},
+		fields=["parent", "idx", "account_head", "cost_center", "tax_amount"],
+	):
+		if (tax.parent, tax.account_head, tax.cost_center or "") not in invoiced:
 			totals[tax.idx] = totals.get(tax.idx, 0.0) + flt(tax.tax_amount)
 	for tax in rows:
 		tax.tax_amount = flt(totals.get(tax.idx), tax.precision("tax_amount"))
@@ -288,6 +297,8 @@ def _add_up_fixed_charges(invoice, delivery_notes: list[frappe._dict]) -> None:
 		kept = [tax for tax in invoice.taxes if tax.charge_type != "Actual" or flt(tax.tax_amount)]
 		if len(kept) != len(invoice.taxes):
 			invoice.set("taxes", kept)
+			for position, tax in enumerate(invoice.taxes, start=1):
+				tax.idx = position
 
 
 def _make_invoice(delivery_notes: list[frappe._dict], posting_date) -> str:
@@ -314,24 +325,36 @@ def _make_invoice(delivery_notes: list[frappe._dict], posting_date) -> str:
 	return invoice.name
 
 
+def _new_transaction() -> None:
+	"""What comes next reads the database as it is now, not as it was when the request began: the
+	drafts another run has just committed are seen. Nothing is written before this point. A test
+	keeps its one transaction, which it rolls back at the end."""
+	if not frappe.flags.in_test:
+		frappe.db.commit()  # nosemgrep -- a new transaction is the point: see the docstring
+
+
 def _lock_customer(customer: str) -> None:
 	"""One run at a time on a client: another run waits here until this transaction ends."""
 	row = frappe.qb.DocType("Customer")
+	frappe.qb.from_(row).select(row.name).where(row.name == customer).for_update().run()
+
+
+def _invoice_customer(customer: str, company: str, to_date, posting_date) -> frappe._dict:
+	"""In a transaction that has read nothing yet (`_new_transaction`), so that what is read after
+	the lock is what the previous run left."""
+	result = frappe._dict(customer=customer, invoices=[], delivery_notes=[], skipped=[], error=None)
 	try:
-		frappe.qb.from_(row).select(row.name).where(row.name == customer).for_update().run()
-	except frappe.QueryTimeoutError:
+		_lock_customer(customer)
+		pending = get_unbilled_delivery_notes(customer, company, to_date)
+		drafts = _draft_invoices([row.name for row in pending], lock=True)
+	except BUSY:
+		# the wait on another run was too long, or the database refused a read on rows that
+		# another run changed meanwhile: nothing was written here
 		frappe.throw(
 			_("Une facturation est déjà en cours pour le client {0}. Réessayez dans un instant.").format(
 				customer
 			)
 		)
-
-
-def _invoice_customer(customer: str, company: str, to_date, posting_date) -> frappe._dict:
-	result = frappe._dict(customer=customer, invoices=[], delivery_notes=[], skipped=[], error=None)
-	_lock_customer(customer)
-	pending = get_unbilled_delivery_notes(customer, company, to_date)
-	drafts = _draft_invoices([row.name for row in pending], lock=True)
 	keys = _group_keys(pending)
 	groups: dict[tuple, list] = {}
 	for row in pending:
@@ -372,8 +395,10 @@ def make_periodic_invoice(
 	notes cannot share one (see the module's note)."""
 	frappe.has_permission("Sales Invoice", "create", throw=True)
 	frappe.has_permission("Customer", "read", doc=customer, throw=True)
+	company = _company(company)
+	_new_transaction()
 	return _invoice_customer(
-		customer, _company(company), getdate(to_date or nowdate()), getdate(posting_date or nowdate())
+		customer, company, getdate(to_date or nowdate()), getdate(posting_date or nowdate())
 	)
 
 
@@ -421,29 +446,65 @@ def run_periodic_invoices(
 	if periode:
 		filters[PERIOD_FIELD] = periode
 	results = []
-	savepoint = "periodic_invoice"
-	for customer in frappe.get_list("Customer", filters=filters, pluck="name", order_by="name", limit=0):
-		messages = len(frappe.local.message_log)
-		frappe.db.savepoint(savepoint)
-		try:
-			result = _invoice_customer(customer, company, to_date, posting_date)
-		except (frappe.ValidationError, frappe.PermissionError) as error:
-			# one client's refused invoice is reported, the others are still invoiced
-			frappe.db.rollback(save_point=savepoint)
-			result = frappe._dict(
-				customer=customer,
-				invoices=[],
-				delivery_notes=[],
-				skipped=[],
-				error=strip_html(str(error)) or _("Facture refusée."),
-			)
-		# what a client's invoice printed is in the result, not in a pile of dialogs
-		del frappe.local.message_log[messages:]
-		if result.invoices or result.skipped or result.error:
-			results.append(result)
+	try:
+		for customer in frappe.get_list("Customer", filters=filters, pluck="name", order_by="name", limit=0):
+			results.append(_invoice_one_of_the_batch(customer, company, to_date, posting_date))
+	except Exception:
+		# not a refusal of one client: the job stops. What was committed stays, and the user who
+		# was told to wait for a result is told there is none.
+		frappe.db.rollback()
+		if notify:
+			_notify_failure(notify, [result for result in results if result])
+			_new_transaction()
+		raise
+	results = [result for result in results if result]
 	if notify:
 		_notify(notify, results)
 	return results
+
+
+def _invoice_one_of_the_batch(customer: str, company: str, to_date, posting_date) -> frappe._dict | None:
+	"""One client of the batch, in its own transaction: committed when its drafts are made, undone
+	alone when it is refused. None when there was nothing to invoice."""
+	savepoint = "periodic_invoice"
+	messages = len(frappe.local.message_log)
+	_new_transaction()
+	frappe.db.savepoint(savepoint)
+	try:
+		result = _invoice_customer(customer, company, to_date, posting_date)
+	except (frappe.ValidationError, frappe.PermissionError) as error:
+		# one client's refused invoice is reported, the others are still invoiced
+		frappe.db.rollback(save_point=savepoint)
+		result = frappe._dict(
+			customer=customer,
+			invoices=[],
+			delivery_notes=[],
+			skipped=[],
+			error=strip_html(str(error)) or _("Facture refusée."),
+		)
+	# what a client's invoice printed is in the result, not in a pile of dialogs
+	del frappe.local.message_log[messages:]
+	_new_transaction()
+	return result if result.invoices or result.skipped or result.error else None
+
+
+def _notify_failure(user: str, results: list[dict]) -> None:
+	invoices = sum(len(result["invoices"]) for result in results)
+	frappe.publish_realtime(BATCH_EVENT, {"results": results, "failed": True}, user=user, after_commit=True)
+	frappe.get_doc(
+		{
+			"doctype": "Notification Log",
+			"for_user": user,
+			"type": "Alert",
+			"subject": _("Facturation périodique interrompue"),
+			"email_content": frappe.utils.escape_html(
+				_(
+					"La facturation s'est arrêtée sur une erreur après {0} facture(s) en brouillon."
+					" Relancez-la : les bons de livraison déjà en brouillon seront laissés de côté."
+				).format(invoices)
+			),
+		}
+	).insert(ignore_permissions=True)
 
 
 def _notify(user: str, results: list[dict]) -> None:
