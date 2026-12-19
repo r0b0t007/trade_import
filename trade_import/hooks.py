@@ -134,12 +134,13 @@ fixtures = [
 # include js in doctype views
 # Client prices (trade_import.client_prices): « Prix standard » on the sales rows, the client's
 # prices from the client form, the end date of a client price.
+# Client statement (trade_import.customer_statement): « Relevé de compte » on the client form.
 doctype_js = {
 	"Quotation": "public/js/prix_standard.js",
 	"Sales Order": "public/js/prix_standard.js",
 	"Delivery Note": "public/js/prix_standard.js",
 	"Sales Invoice": "public/js/prix_standard.js",
-	"Customer": "public/js/customer_prices.js",
+	"Customer": ["public/js/customer_prices.js", "public/js/customer_statement.js"],
 	"Item Price": "public/js/item_price.js",
 }
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
@@ -185,7 +186,7 @@ doctype_js = {
 # ------------
 
 # before_install = "trade_import.install.before_install"
-# after_install = "trade_import.install.after_install"
+after_install = "trade_import.customer_statement.sync_print_format_html"
 
 # Uninstallation
 # ------------
@@ -460,7 +461,11 @@ override_doctype_dashboards = {
 # auto_cancel_exempted_doctypes = ["Auto Repeat"]
 
 # Warn when another app's override of a guarded method takes precedence over trade_import's.
-after_migrate = ["trade_import.cost_confidentiality.warn_if_overridden_elsewhere"]
+after_migrate = [
+	"trade_import.cost_confidentiality.warn_if_overridden_elsewhere",
+	# the statement's layout file into its Print Format record (trade_import.customer_statement)
+	"trade_import.customer_statement.sync_print_format_html",
+]
 
 # Ignore links to specified DocTypes when deleting documents
 # -----------------------------------------------------------
