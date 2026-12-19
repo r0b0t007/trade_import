@@ -253,9 +253,9 @@ class TestStockComptable(IntegrationTestCase):
 			)
 
 		on = {"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1}
-		self._receive_stock(10)
 		# an invoice that moved the stock itself, before the rule
 		with self.change_settings("Trade Import Settings", {**on, "require_delivery_note_before_invoice": 0}):
+			self._receive_stock(10)
 			legacy = invoice(update_stock=1).insert()
 			legacy.submit()
 		self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 7.0)
