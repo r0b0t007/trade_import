@@ -38,6 +38,8 @@ fixtures = [
 					"Sales Order Item-prix_standard",
 					"Delivery Note Item-prix_standard",
 					"Sales Invoice Item-prix_standard",
+					"Customer-mode_facturation",
+					"Customer-periode_facturation",
 				],
 			]
 		],
@@ -134,15 +136,17 @@ fixtures = [
 # include js in doctype views
 # Client prices (trade_import.client_prices): « Prix standard » on the sales rows, the client's
 # prices from the client form, the end date of a client price.
+# Periodic invoicing (trade_import.periodic_invoicing): « Facturer les BL » on the client form and,
+# for every « Périodique » client at once, on the list of sales invoices.
 doctype_js = {
 	"Quotation": "public/js/prix_standard.js",
 	"Sales Order": "public/js/prix_standard.js",
 	"Delivery Note": "public/js/prix_standard.js",
 	"Sales Invoice": "public/js/prix_standard.js",
-	"Customer": "public/js/customer_prices.js",
+	"Customer": ["public/js/customer_prices.js", "public/js/customer_periodic_invoicing.js"],
 	"Item Price": "public/js/item_price.js",
 }
-# doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
+doctype_list_js = {"Sales Invoice": "public/js/sales_invoice_list.js"}
 # doctype_kanban_js = {"doctype" : "public/js/doctype_kanban.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
 # doctype_calendar_js = {"doctype" : "public/js/doctype_calendar.js"}
@@ -312,6 +316,7 @@ doc_events = {
 		"validate": [
 			"trade_import.stock_comptable.validate_sales_invoice",
 			"trade_import.client_prices.set_prix_standard",
+			"trade_import.periodic_invoicing.warn_other_unbilled_delivery_notes",
 		],
 		"on_submit": "trade_import.stock_comptable.on_submit_sales_invoice",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_sales_invoice",

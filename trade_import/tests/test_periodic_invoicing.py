@@ -1,0 +1,299 @@
+from unittest.mock import patch
+
+import frappe
+from erpnext.selling.doctype.customer.customer import get_customer_outstanding
+from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice, make_sales_return
+from frappe.tests import IntegrationTestCase
+from frappe.utils import add_days, flt, nowdate
+
+from trade_import import periodic_invoicing
+from trade_import.tests.utils import _ensure_test_master_data, as_user, make_user
+
+OTHER_CUSTOMER = "_Test PI Autre Client"
+
+
+class TestPeriodicInvoicing(IntegrationTestCase):
+	def setUp(self):
+		super().setUp()
+		(
+			self.company,
+			self.currency,
+			self.price_list,
+			self.warehouse,
+			self.item_code,
+			self.customer,
+		) = _ensure_test_master_data()
+		frappe.db.set_value("Customer", self.customer, "mode_facturation", periodic_invoicing.PERIODIC)
+		frappe.clear_document_cache("Customer", self.customer)
+		self._receive_stock(100)
+
+	def tearDown(self):
+		frappe.db.rollback()
+		frappe.clear_document_cache("Customer", self.customer)
+		frappe.clear_messages()
+		super().tearDown()
+
+	def _receive_stock(self, qty: float):
+		entry = frappe.get_doc(
+			{
+				"doctype": "Stock Entry",
+				"stock_entry_type": "Material Receipt",
+				"company": self.company,
+				"posting_date": nowdate(),
+				"items": [
+					{"item_code": self.item_code, "t_warehouse": self.warehouse, "qty": qty, "basic_rate": 50}
+				],
+			}
+		).insert()
+		entry.submit()
+
+	def _other_customer(self, mode=periodic_invoicing.PERIODIC) -> str:
+		if not frappe.db.exists("Customer", OTHER_CUSTOMER):
+			source = frappe.db.get_value(
+				"Customer", self.customer, ["customer_group", "territory"], as_dict=True
+			)
+			frappe.get_doc(
+				{
+					"doctype": "Customer",
+					"customer_name": OTHER_CUSTOMER,
+					"customer_type": "Company",
+					"customer_group": source.customer_group,
+					"territory": source.territory,
+				}
+			).insert(ignore_permissions=True)
+		frappe.db.set_value("Customer", OTHER_CUSTOMER, "mode_facturation", mode)
+		frappe.clear_document_cache("Customer", OTHER_CUSTOMER)
+		return OTHER_CUSTOMER
+
+	def _deliver(self, qty: float, rate: float = 100.0, customer: str | None = None, submit=True):
+		note = frappe.get_doc(
+			{
+				"doctype": "Delivery Note",
+				"company": self.company,
+				"customer": customer or self.customer,
+				"currency": self.currency,
+				"selling_price_list": self.price_list,
+				"posting_date": nowdate(),
+				"items": [
+					{"item_code": self.item_code, "qty": qty, "rate": rate, "warehouse": self.warehouse}
+				],
+			}
+		).insert()
+		if submit:
+			note.submit()
+		return note
+
+	def _invoice(self, customer: str | None = None, to_date=None) -> dict:
+		return periodic_invoicing.make_periodic_invoice(
+			customer or self.customer, to_date=to_date, company=self.company
+		)
+
+	# --- one client -------------------------------------------------------------------------
+
+	def test_one_draft_invoice_from_every_unbilled_delivery_note(self):
+		first, second = self._deliver(4), self._deliver(6, rate=50)
+		result = self._invoice()
+
+		self.assertEqual(len(result.invoices), 1)
+		self.assertEqual(result.delivery_notes, [first.name, second.name])
+		invoice = frappe.get_doc("Sales Invoice", result.invoices[0])
+		self.assertEqual(invoice.docstatus, 0)
+		self.assertEqual(invoice.customer, self.customer)
+		self.assertEqual([row.delivery_note for row in invoice.items], [first.name, second.name])
+		self.assertEqual([flt(row.qty) for row in invoice.items], [4, 6])
+		self.assertEqual(flt(invoice.net_total), 700)
+		self.assertEqual(invoice.update_stock, 0)
+		# the invoice names each delivery note
+		self.assertIn(first.name, invoice.remarks)
+		self.assertIn(second.name, invoice.remarks)
+
+		invoice.submit()
+		for note in (first, second):
+			self.assertEqual(flt(frappe.db.get_value("Delivery Note", note.name, "per_billed")), 100)
+		self.assertEqual(periodic_invoicing.get_unbilled_delivery_notes(self.customer, self.company), [])
+
+	def test_only_delivery_notes_up_to_the_end_date(self):
+		self._deliver(4)
+		result = self._invoice(to_date=add_days(nowdate(), -1))
+		self.assertEqual(result.invoices, [])
+		self.assertEqual(result.delivery_notes, [])
+
+	def test_nothing_to_invoice(self):
+		self._deliver(4, submit=False)  # a draft delivery note is not invoiced
+		result = self._invoice()
+		self.assertEqual(result.invoices, [])
+		self.assertEqual(result.skipped, [])
+
+	def test_partly_invoiced_delivery_note_gives_what_is_left(self):
+		note = self._deliver(10)
+		partial = make_sales_invoice(note.name)
+		partial.items[0].qty = 3
+		partial.flags.periodic_invoicing = True
+		partial.insert()
+		partial.submit()
+
+		result = self._invoice()
+		invoice = frappe.get_doc("Sales Invoice", result.invoices[0])
+		self.assertEqual(len(invoice.items), 1)
+		self.assertEqual(flt(invoice.items[0].qty), 7)
+
+	def test_returned_quantity_is_not_invoiced(self):
+		kept, returned = self._deliver(5), self._deliver(4)
+		back = make_sales_return(returned.name)
+		back.items[0].qty = -4
+		back.insert()
+		back.submit()
+		partly = self._deliver(6)
+		back = make_sales_return(partly.name)
+		back.items[0].qty = -2
+		back.insert()
+		back.submit()
+
+		result = self._invoice()
+		# the fully returned note has nothing left, and a return is never invoiced here
+		self.assertEqual(result.delivery_notes, [kept.name, partly.name])
+		invoice = frappe.get_doc("Sales Invoice", result.invoices[0])
+		self.assertEqual([flt(row.qty) for row in invoice.items], [5, 4])
+		self.assertFalse(invoice.is_return)
+
+	def test_a_second_run_does_not_invoice_a_draft_again(self):
+		note = self._deliver(4)
+		first = self._invoice()
+		later = self._deliver(2)
+
+		second = self._invoice()
+		self.assertEqual(second.skipped, [{"delivery_note": note.name, "sales_invoice": first.invoices[0]}])
+		self.assertEqual(second.delivery_notes, [later.name])
+		self.assertEqual(len(second.invoices), 1)
+		self.assertNotEqual(second.invoices, first.invoices)
+
+	def test_works_when_a_delivery_note_is_required_before_the_invoice(self):
+		with self.change_settings(
+			"Trade Import Settings", {"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1}
+		):
+			self._receive_stock(10)  # received with the setting on: it is in the stock comptable
+			self._deliver(4)
+			invoice = frappe.get_doc("Sales Invoice", self._invoice().invoices[0])
+			invoice.submit()
+			self.assertEqual(invoice.docstatus, 1)
+
+	# --- every periodic client ----------------------------------------------------------------
+
+	def test_batch_invoices_periodic_clients_only(self):
+		per_delivery = self._other_customer(mode="À la livraison")
+		mine = self._deliver(4)
+		self._deliver(3, customer=per_delivery)
+
+		results = periodic_invoicing.make_periodic_invoices(company=self.company)
+		ours = [result for result in results if result.customer in (self.customer, per_delivery)]
+		self.assertEqual([result.customer for result in ours], [self.customer])
+		self.assertEqual(ours[0].delivery_notes, [mine.name])
+		self.assertEqual(len(ours[0].invoices), 1)
+
+	def test_batch_one_invoice_per_client_and_period_filter(self):
+		other = self._other_customer()
+		frappe.db.set_value("Customer", self.customer, "periode_facturation", "Mensuelle")
+		frappe.db.set_value("Customer", other, "periode_facturation", "Hebdomadaire")
+		self._deliver(4)
+		self._deliver(3, customer=other)
+
+		weekly = periodic_invoicing.make_periodic_invoices(company=self.company, periode="Hebdomadaire")
+		self.assertEqual([r.customer for r in weekly if r.customer in (self.customer, other)], [other])
+		everyone = periodic_invoicing.make_periodic_invoices(company=self.company)
+		by_customer = {r.customer: r for r in everyone}
+		self.assertEqual(len(by_customer[self.customer].invoices), 1)
+		# the weekly client's note is on the draft of the first run
+		self.assertEqual(by_customer[other].invoices, [])
+		self.assertEqual(len(by_customer[other].skipped), 1)
+
+	def test_batch_reports_a_refused_client_and_invoices_the_others(self):
+		other = self._other_customer()
+		self._deliver(4)
+		self._deliver(3, customer=other)
+		real = periodic_invoicing._invoice_customer
+
+		def refuse_one(customer, company, to_date):
+			if customer == other:
+				frappe.throw("Facture refusée")
+			return real(customer, company, to_date)
+
+		with patch.object(periodic_invoicing, "_invoice_customer", side_effect=refuse_one):
+			results = periodic_invoicing.make_periodic_invoices(company=self.company)
+		by_customer = {r.customer: r for r in results}
+		self.assertIn("Facture refusée", by_customer[other].error)
+		self.assertEqual(by_customer[other].invoices, [])
+		self.assertEqual(len(by_customer[self.customer].invoices), 1)
+
+	# --- warning on a hand-made invoice ---------------------------------------------------------
+
+	def _warned(self) -> bool:
+		return any("facturation périodique" in str(m.get("message", "")) for m in frappe.message_log)
+
+	def test_warns_when_a_hand_made_invoice_leaves_delivery_notes_out(self):
+		first, second = self._deliver(4), self._deliver(6)
+		frappe.clear_messages()
+		invoice = make_sales_invoice(first.name)
+		invoice.insert()
+		self.assertTrue(self._warned())
+		self.assertIn(second.name, str(frappe.message_log[-1].get("message")))
+		# a warning only: the invoice is saved and can be submitted
+		invoice.submit()
+		self.assertEqual(invoice.docstatus, 1)
+
+	def test_no_warning_for_a_client_invoiced_at_delivery(self):
+		frappe.db.set_value("Customer", self.customer, "mode_facturation", "À la livraison")
+		frappe.clear_document_cache("Customer", self.customer)
+		first = self._deliver(4)
+		self._deliver(6)
+		frappe.clear_messages()
+		make_sales_invoice(first.name).insert()
+		self.assertFalse(self._warned())
+
+	def test_no_warning_when_nothing_else_is_left(self):
+		only = self._deliver(4)
+		frappe.clear_messages()
+		make_sales_invoice(only.name).insert()
+		self.assertFalse(self._warned())
+
+	def test_no_warning_from_the_action(self):
+		self._deliver(4)
+		self._deliver(6)
+		frappe.clear_messages()
+		self._invoice()
+		self.assertFalse(self._warned())
+
+	# --- permissions --------------------------------------------------------------------------
+
+	def test_needs_the_right_to_create_sales_invoices(self):
+		self._deliver(4)
+		reader = make_user("pi-lecteur@example.com", "Stock User", case=self)
+		with as_user(reader):
+			self.assertRaises(frappe.PermissionError, self._invoice)
+
+	def test_a_limited_salesperson_only_invoices_their_clients(self):
+		self._deliver(4)
+		role = "Sales User"
+		seller = make_user("pi-commercial@example.com", role, "Accounts User", case=self)
+		with self.change_settings(
+			"Trade Import Settings", {"limiter_commerciaux": 1, "role_commercial_limite": role}
+		):
+			with as_user(seller):
+				self.assertRaises(frappe.PermissionError, self._invoice)
+				self.assertEqual(periodic_invoicing.make_periodic_invoices(company=self.company), [])
+
+	# --- credit limit (CHW-392) -----------------------------------------------------------------
+
+	def test_credit_limit_counts_delivery_notes_not_invoiced_yet(self):
+		"""ERPNext counts the delivery notes not invoiced yet in the client's outstanding, so a
+		« Périodique » client cannot be delivered past its credit limit while waiting for the invoice."""
+		customer = frappe.get_doc("Customer", self.customer)
+		customer.append("credit_limits", {"company": self.company, "credit_limit": 500})
+		customer.save(ignore_permissions=True)
+		before = get_customer_outstanding(self.customer, self.company)
+
+		self._deliver(4)  # 400, not invoiced
+		self.assertEqual(flt(get_customer_outstanding(self.customer, self.company) - before), 400)
+
+		over = self._deliver(2, submit=False)  # 200 more: 600 for a limit of 500
+		with self.change_settings("Accounts Settings", {"credit_controller": ""}):
+			self.assertRaises(frappe.ValidationError, over.submit)
