@@ -209,20 +209,147 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 	def test_batch_reports_a_refused_client_and_invoices_the_others(self):
 		other = self._other_customer()
 		self._deliver(4)
+		refused = self._deliver(3, customer=other)
+		real = periodic_invoicing._make_invoice
+
+		def refuse_one(delivery_notes, posting_date):
+			name = real(delivery_notes, posting_date)  # the draft is inserted, then refused
+			if delivery_notes[0].name == refused.name:
+				frappe.throw("Facture <b>refusée</b>")
+			return name
+
+		frappe.clear_messages()
+		with patch.object(periodic_invoicing, "_make_invoice", side_effect=refuse_one):
+			results = periodic_invoicing.make_periodic_invoices(company=self.company)
+		by_customer = {r.customer: r for r in results}
+		self.assertEqual(by_customer[other].error, "Facture refusée")
+		self.assertEqual(by_customer[other].invoices, [])
+		self.assertEqual(len(by_customer[self.customer].invoices), 1)
+		# the refused client's draft is rolled back, its message is not left for the user
+		self.assertFalse(frappe.db.exists("Sales Invoice Item", {"delivery_note": refused.name}))
+		self.assertEqual(frappe.message_log, [])
+
+	def test_batch_reports_a_client_the_user_may_not_invoice(self):
+		other = self._other_customer()
+		self._deliver(4)
 		self._deliver(3, customer=other)
 		real = periodic_invoicing._invoice_customer
 
-		def refuse_one(customer, company, to_date):
+		def deny_one(customer, *args):
 			if customer == other:
-				frappe.throw("Facture refusée")
-			return real(customer, company, to_date)
+				raise frappe.PermissionError("Non autorisé")
+			return real(customer, *args)
 
-		with patch.object(periodic_invoicing, "_invoice_customer", side_effect=refuse_one):
+		with patch.object(periodic_invoicing, "_invoice_customer", side_effect=deny_one):
 			results = periodic_invoicing.make_periodic_invoices(company=self.company)
 		by_customer = {r.customer: r for r in results}
-		self.assertIn("Facture refusée", by_customer[other].error)
-		self.assertEqual(by_customer[other].invoices, [])
+		self.assertEqual(by_customer[other].error, "Non autorisé")
 		self.assertEqual(len(by_customer[self.customer].invoices), 1)
+
+	# --- what may share an invoice --------------------------------------------------------------
+
+	def _tax_account(self) -> str:
+		return frappe.db.get_value(
+			"Account", {"company": self.company, "account_type": "Tax", "is_group": 0}, "name"
+		) or frappe.db.get_value(
+			"Account", {"company": self.company, "root_type": "Liability", "is_group": 0}, "name"
+		)
+
+	def _deliver_with(self, qty: float, taxes=None, **header):
+		note = frappe.get_doc(
+			{
+				"doctype": "Delivery Note",
+				"company": self.company,
+				"customer": self.customer,
+				"currency": self.currency,
+				"selling_price_list": self.price_list,
+				"posting_date": nowdate(),
+				"items": [
+					{"item_code": self.item_code, "qty": qty, "rate": 100, "warehouse": self.warehouse}
+				],
+				"taxes": taxes or [],
+				**header,
+			}
+		).insert()
+		note.submit()
+		return note
+
+	def _vat(self, rate: float = 20) -> dict:
+		return {
+			"charge_type": "On Net Total",
+			"account_head": self._tax_account(),
+			"description": "TVA",
+			"rate": rate,
+		}
+
+	def test_same_percentage_taxes_are_computed_on_every_row(self):
+		self._deliver_with(4, taxes=[self._vat()])
+		self._deliver_with(6, taxes=[self._vat()])
+		result = self._invoice()
+		self.assertEqual(len(result.invoices), 1)
+		invoice = frappe.get_doc("Sales Invoice", result.invoices[0])
+		self.assertEqual(flt(invoice.net_total), 1000)
+		self.assertEqual(len(invoice.taxes), 1)
+		self.assertEqual(flt(invoice.total_taxes_and_charges), 200)
+		self.assertEqual(flt(invoice.grand_total), 1200)
+
+	def test_different_tax_rows_do_not_share_an_invoice(self):
+		taxed = self._deliver_with(4, taxes=[self._vat()])
+		exempt = self._deliver_with(6)
+		result = self._invoice()
+		self.assertEqual(len(result.invoices), 2)
+		totals = {}
+		for name in result.invoices:
+			invoice = frappe.get_doc("Sales Invoice", name)
+			totals[invoice.items[0].delivery_note] = flt(invoice.grand_total)
+		self.assertEqual(totals, {taxed.name: 480, exempt.name: 600})
+
+	def test_a_fixed_charge_keeps_its_delivery_note_on_its_own_invoice(self):
+		transport = {
+			"charge_type": "Actual",
+			"account_head": self._tax_account(),
+			"description": "Transport",
+			"tax_amount": 50,
+		}
+		first = self._deliver_with(4, taxes=[transport])
+		second = self._deliver_with(6, taxes=[transport])
+		result = self._invoice()
+		self.assertEqual(len(result.invoices), 2)
+		totals = {}
+		for name in result.invoices:
+			invoice = frappe.get_doc("Sales Invoice", name)
+			totals[invoice.items[0].delivery_note] = flt(invoice.grand_total)
+		# each transport amount is charged once
+		self.assertEqual(totals, {first.name: 450, second.name: 650})
+
+	def test_header_discounts_are_not_spread_over_other_delivery_notes(self):
+		discounted = self._deliver_with(4, additional_discount_percentage=10)
+		plain = self._deliver_with(6)
+		same = self._deliver_with(2, additional_discount_percentage=10)
+		fixed = self._deliver_with(1, discount_amount=30, apply_discount_on="Grand Total")
+		result = self._invoice()
+		totals = {}
+		for name in result.invoices:
+			invoice = frappe.get_doc("Sales Invoice", name)
+			totals[tuple(row.delivery_note for row in invoice.items)] = flt(invoice.grand_total)
+		self.assertEqual(
+			totals,
+			{
+				(discounted.name, same.name): 540,  # 600 less 10 %
+				(plain.name,): 600,
+				(fixed.name,): 70,
+			},
+		)
+
+	def test_invoice_date_and_due_date(self):
+		self._deliver(4)
+		date = add_days(nowdate(), -2)
+		result = periodic_invoicing.make_periodic_invoice(
+			self.customer, company=self.company, posting_date=date
+		)
+		invoice = frappe.get_doc("Sales Invoice", result.invoices[0])
+		self.assertEqual(str(invoice.posting_date), date)
+		self.assertEqual(str(invoice.due_date), date)
 
 	# --- warning on a hand-made invoice ---------------------------------------------------------
 

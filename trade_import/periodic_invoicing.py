@@ -9,7 +9,16 @@ What goes on the invoice:
 - delivery notes of the client and the company, submitted, not closed, not returns, dated up to
   the end date, with a quantity left to invoice (delivered, less invoiced, less returned), as
   ERPNext's own « Sales Invoice from Delivery Note » counts it;
-- one invoice per currency and per sales taxes template: an invoice has one of each;
+- delivery notes are put on the same invoice only when the invoice can stand for each of them:
+  same currency and exchange rate, same tax rows (charge type, account, rate, tax category) and
+  same header discount percentage. A delivery note with a fixed charge (an « Actual » tax row,
+  such as a transport amount) or a fixed discount amount gets an invoice of its own: ERPNext keeps
+  the tax rows and the header of the last note mapped, so a merged invoice would charge one
+  transport for several, or spread one note's discount over the others;
+- the other header fields (price list, cost centre, project, addresses, sales partner, payment
+  terms) are those of the last delivery note of the invoice, as when ERPNext's « Get Items From »
+  adds several notes to an invoice;
+- the invoice date is the one asked for (today by default) and the due date is counted from it;
 - a delivery note already on a draft invoice is left out and reported, so running the action twice
   does not invoice it twice;
 - the remarks of the invoice list each delivery note with its date.
@@ -20,6 +29,9 @@ invoiced, a return made after it needs its credit note.
 The batch run does the same for every client in « Périodique » mode the user can read. A client
 whose invoice is refused (a validation of ERPNext or of another app) is reported and does not stop
 the others.
+
+The two actions hold a lock per site while they run, so two users do not make two drafts of the
+same delivery notes at the same moment (ERPNext would refuse the second at submission anyway).
 
 A hand-made invoice from a delivery note of a « Périodique » client gets a warning when it leaves
 other delivery notes of the client uninvoiced. It never blocks: the same client can be invoiced
@@ -36,8 +48,8 @@ from erpnext.stock.doctype.delivery_note.delivery_note import (
 	make_sales_invoice,
 )
 from frappe import _
-from frappe.utils import flt, format_date, getdate, nowdate
-from frappe.utils.messages import clear_last_message
+from frappe.utils import flt, format_date, getdate, nowdate, strip_html
+from frappe.utils.synchronization import filelock
 
 MODE_FIELD = "mode_facturation"
 PERIOD_FIELD = "periode_facturation"
@@ -73,7 +85,11 @@ def get_unbilled_delivery_notes(customer: str, company: str, to_date=None) -> li
 			delivery_note.name,
 			delivery_note.posting_date,
 			delivery_note.currency,
-			delivery_note.taxes_and_charges,
+			delivery_note.conversion_rate,
+			delivery_note.tax_category,
+			delivery_note.apply_discount_on,
+			delivery_note.additional_discount_percentage,
+			delivery_note.discount_amount,
 		)
 		.where(delivery_note.docstatus == 1)
 		.where(delivery_note.customer == customer)
@@ -108,30 +124,87 @@ def _remarks(delivery_notes: list[frappe._dict]) -> str:
 	return _("Bons de livraison facturés : {0}").format(listed)
 
 
-def _make_invoice(delivery_notes: list[frappe._dict]) -> str:
+def _group_keys(delivery_notes: list[frappe._dict]) -> dict[str, tuple]:
+	"""Delivery note -> what it must share with another note to be on the same invoice."""
+	taxes: dict[str, list] = {}
+	fixed_charge = set()
+	if delivery_notes:
+		for tax in frappe.get_all(
+			"Sales Taxes and Charges",
+			filters={"parenttype": "Delivery Note", "parent": ("in", [row.name for row in delivery_notes])},
+			fields=[
+				"parent",
+				"charge_type",
+				"account_head",
+				"cost_center",
+				"rate",
+				"included_in_print_rate",
+				"row_id",
+			],
+			order_by="parent, idx",
+		):
+			if tax.charge_type == "Actual":
+				fixed_charge.add(tax.parent)
+			taxes.setdefault(tax.parent, []).append(
+				(
+					tax.charge_type,
+					tax.account_head,
+					tax.cost_center,
+					flt(tax.rate),
+					tax.included_in_print_rate,
+					tax.row_id,
+				)
+			)
+	keys = {}
+	for row in delivery_notes:
+		percentage = flt(row.additional_discount_percentage)
+		if row.name in fixed_charge or (flt(row.discount_amount) and not percentage):
+			keys[row.name] = ("alone", row.name)
+			continue
+		keys[row.name] = (
+			row.currency,
+			flt(row.conversion_rate, 9),
+			row.tax_category or "",
+			tuple(taxes.get(row.name, [])),
+			(row.apply_discount_on, percentage) if percentage else None,
+		)
+	return keys
+
+
+def _make_invoice(delivery_notes: list[frappe._dict], posting_date) -> str:
 	invoice = None
 	for row in delivery_notes:
 		invoice = make_sales_invoice(row.name, invoice)
 	invoice.flags.periodic_invoicing = True
+	invoice.set_posting_time = 1
+	invoice.posting_date = posting_date
+	# counted again from the invoice date, at validation
+	invoice.due_date = None
+	invoice.set("payment_schedule", [])
 	invoice.remarks = _remarks(delivery_notes)
 	invoice.insert()
 	return invoice.name
 
 
-def _invoice_customer(customer: str, company: str, to_date) -> frappe._dict:
+def _invoice_customer(customer: str, company: str, to_date, posting_date) -> frappe._dict:
 	result = frappe._dict(customer=customer, invoices=[], delivery_notes=[], skipped=[], error=None)
 	pending = get_unbilled_delivery_notes(customer, company, to_date)
 	drafts = _draft_invoices([row.name for row in pending])
+	keys = _group_keys(pending)
 	groups: dict[tuple, list] = {}
 	for row in pending:
 		if row.name in drafts:
 			result.skipped.append({"delivery_note": row.name, "sales_invoice": drafts[row.name]})
 			continue
-		groups.setdefault((row.currency, row.taxes_and_charges or ""), []).append(row)
+		groups.setdefault(keys[row.name], []).append(row)
 	for rows in groups.values():
-		result.invoices.append(_make_invoice(rows))
+		result.invoices.append(_make_invoice(rows, posting_date))
 		result.delivery_notes += [row.name for row in rows]
 	return result
+
+
+def _lock():
+	return filelock("trade_import_periodic_invoicing", timeout=60)
 
 
 def _company(company: str | None) -> str:
@@ -142,41 +215,61 @@ def _company(company: str | None) -> str:
 
 
 @frappe.whitelist()
-def make_periodic_invoice(customer: str, to_date: str | None = None, company: str | None = None) -> dict:
-	"""One draft Sales Invoice (one per currency and taxes template) from the client's uninvoiced
-	delivery notes dated up to `to_date` (today when empty)."""
+def make_periodic_invoice(
+	customer: str,
+	to_date: str | None = None,
+	company: str | None = None,
+	posting_date: str | None = None,
+) -> dict:
+	"""Draft Sales Invoices from the client's uninvoiced delivery notes dated up to `to_date`
+	(today when empty), dated `posting_date` (today when empty). One invoice unless the delivery
+	notes cannot share one (see the module's note)."""
 	frappe.has_permission("Sales Invoice", "create", throw=True)
 	frappe.has_permission("Customer", "read", doc=customer, throw=True)
-	return _invoice_customer(customer, _company(company), getdate(to_date or nowdate()))
+	company = _company(company)
+	with _lock():
+		return _invoice_customer(
+			customer, company, getdate(to_date or nowdate()), getdate(posting_date or nowdate())
+		)
 
 
 @frappe.whitelist()
 def make_periodic_invoices(
-	to_date: str | None = None, company: str | None = None, periode: str | None = None
+	to_date: str | None = None,
+	company: str | None = None,
+	periode: str | None = None,
+	posting_date: str | None = None,
 ) -> list[dict]:
 	"""`make_periodic_invoice` for every « Périodique » client the user can read, optionally only
 	those of one period. Clients with nothing to invoice are left out of the result."""
 	frappe.has_permission("Sales Invoice", "create", throw=True)
 	company = _company(company)
 	to_date = getdate(to_date or nowdate())
+	posting_date = getdate(posting_date or nowdate())
 	filters = {MODE_FIELD: PERIODIC, "disabled": 0}
 	if periode:
 		filters[PERIOD_FIELD] = periode
 	results = []
-	for customer in frappe.get_list("Customer", filters=filters, pluck="name", order_by="name", limit=0):
-		savepoint = "periodic_invoice"
-		frappe.db.savepoint(savepoint)
-		try:
-			result = _invoice_customer(customer, company, to_date)
-		except frappe.ValidationError as error:
-			# one client's refused invoice is reported, the others are still invoiced
-			frappe.db.rollback(save_point=savepoint)
-			clear_last_message()
-			result = frappe._dict(
-				customer=customer, invoices=[], delivery_notes=[], skipped=[], error=str(error)
-			)
-		if result.invoices or result.skipped or result.error:
-			results.append(result)
+	savepoint = "periodic_invoice"
+	with _lock():
+		for customer in frappe.get_list("Customer", filters=filters, pluck="name", order_by="name", limit=0):
+			messages = len(frappe.local.message_log)
+			frappe.db.savepoint(savepoint)
+			try:
+				result = _invoice_customer(customer, company, to_date, posting_date)
+			except (frappe.ValidationError, frappe.PermissionError) as error:
+				# one client's refused invoice is reported, the others are still invoiced
+				frappe.db.rollback(save_point=savepoint)
+				del frappe.local.message_log[messages:]
+				result = frappe._dict(
+					customer=customer,
+					invoices=[],
+					delivery_notes=[],
+					skipped=[],
+					error=strip_html(str(error)) or _("Facture refusée."),
+				)
+			if result.invoices or result.skipped or result.error:
+				results.append(result)
 	return results
 
 
@@ -193,7 +286,8 @@ def warn_other_unbilled_delivery_notes(doc, method=None):
 		for row in get_unbilled_delivery_notes(doc.customer, doc.company, doc.get("posting_date"))
 		if row.name not in invoiced
 	]
-	others = [name for name in others if name not in _draft_invoices(others)]
+	drafts = _draft_invoices(others)
+	others = [name for name in others if name not in drafts]
 	if not others:
 		return
 	frappe.msgprint(

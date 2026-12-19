@@ -23,12 +23,20 @@ frappe.ui.form.on("Customer", {
 						reqd: 1,
 						default: frappe.datetime.get_today(),
 					},
+					{
+						fieldname: "posting_date",
+						label: __("Date de la facture"),
+						fieldtype: "Date",
+						reqd: 1,
+						default: frappe.datetime.get_today(),
+					},
 				],
 				(values) =>
 					frappe
 						.xcall("trade_import.periodic_invoicing.make_periodic_invoice", {
 							customer: frm.doc.name,
 							to_date: values.to_date,
+							posting_date: values.posting_date,
 							company: values.company,
 						})
 						.then((result) => {

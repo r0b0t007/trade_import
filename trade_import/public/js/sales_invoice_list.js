@@ -63,6 +63,13 @@
 						default: frappe.datetime.get_today(),
 					},
 					{
+						fieldname: "posting_date",
+						label: __("Date de la facture"),
+						fieldtype: "Date",
+						reqd: 1,
+						default: frappe.datetime.get_today(),
+					},
+					{
 						fieldname: "periode",
 						label: __("Période de facturation"),
 						fieldtype: "Select",
