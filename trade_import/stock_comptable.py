@@ -260,6 +260,7 @@ def validate_sales_invoice(doc, method=None) -> None:
 			)
 		)
 	if cint(doc.is_return):
+		_validate_credit_note_from_returned_goods(doc)
 		return
 
 	for row in doc.get("items") or []:
@@ -278,6 +279,30 @@ def validate_sales_invoice(doc, method=None) -> None:
 			)
 
 
+def _validate_credit_note_from_returned_goods(doc) -> None:
+	"""A credit note for a stock article is made from a submitted delivery note return, so the goods
+	are back in the real stock when the credit note puts them back in the Stock Comptable. Made from
+	the invoice, or by hand, it would raise the Stock Comptable for goods the stock never got back.
+	Discounts and goods the client keeps are credited on a non-stock article."""
+	if _returns_stock_of_its_invoice(doc):
+		return
+	for row in doc.get("items") or []:
+		if not _is_stock_item(row.item_code):
+			continue
+		returned = row.get("dn_detail") and frappe.db.get_value(
+			"Delivery Note", row.get("delivery_note"), ["is_return", "docstatus"], as_dict=True
+		)
+		if not (returned and cint(returned.is_return) and cint(returned.docstatus) == 1):
+			frappe.throw(
+				_(
+					"Ligne {0} : un avoir pour l'article {1} se fait depuis un bon de livraison de "
+					"retour validé (sur le retour : Créer > Facture de vente). Une remise, ou une "
+					"marchandise que le client garde, se fait par un avoir sur un article hors stock."
+				).format(row.idx, row.item_code),
+				title=_("Retour de marchandise requis"),
+			)
+
+
 def _returns_stock_of_its_invoice(doc) -> bool:
 	return bool(
 		cint(doc.is_return)
@@ -287,13 +312,10 @@ def _returns_stock_of_its_invoice(doc) -> bool:
 
 
 def extend_bootinfo(bootinfo) -> None:
-	"""The two switches the sales invoice form follows (public/js/sales_invoice.js). Run on every
-	page load, not only when the session's boot is cached, so a change of setting reaches the form
-	at the next page load."""
-	bootinfo.trade_import_invoice_stock = {
-		"delivery_note_required": is_delivery_note_required(),
-		"stock_comptable": is_stock_comptable_enabled(),
-	}
+	"""The switch the sales invoice form follows (public/js/sales_invoice.js). Run on every page
+	load, not only when the session's boot is cached, so a change of setting reaches the form at the
+	next page load."""
+	bootinfo.trade_import_invoice_stock = {"delivery_note_required": is_delivery_note_required()}
 
 
 def _no_warehouse_error(row, item_code: str) -> None:

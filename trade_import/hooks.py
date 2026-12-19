@@ -138,12 +138,12 @@ doctype_js = {
 	"Quotation": "public/js/prix_standard.js",
 	"Sales Order": "public/js/prix_standard.js",
 	"Delivery Note": "public/js/prix_standard.js",
-	# and « Update stock » and the line warehouse, which follow the Stock Comptable switches
+	# and « Update stock », which follows the delivery note rule
 	"Sales Invoice": ["public/js/prix_standard.js", "public/js/sales_invoice.js"],
 	"Customer": "public/js/customer_prices.js",
 	"Item Price": "public/js/item_price.js",
 }
-# The sales invoice form reads the Stock Comptable switches at each page load
+# The sales invoice form reads the delivery note rule at each page load
 # (stock_comptable.extend_bootinfo).
 extend_bootinfo = "trade_import.stock_comptable.extend_bootinfo"
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}

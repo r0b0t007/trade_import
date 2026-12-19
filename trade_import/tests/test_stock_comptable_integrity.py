@@ -214,9 +214,7 @@ class TestStockComptableIntegrity(IntegrationTestCase):
 		bootinfo = frappe._dict()
 		with self.change_settings(SETTINGS, {**ON, "require_delivery_note_before_invoice": 1}):
 			stock_comptable.extend_bootinfo(bootinfo)
-		self.assertEqual(
-			bootinfo.trade_import_invoice_stock, {"delivery_note_required": True, "stock_comptable": True}
-		)
+		self.assertEqual(bootinfo.trade_import_invoice_stock, {"delivery_note_required": True})
 
 	def test_drop_shipped_row_needs_no_warehouse_and_moves_nothing(self):
 		doc = frappe._dict(items=[self._row(delivered_by_supplier=1)], packed_items=[])

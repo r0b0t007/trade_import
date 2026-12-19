@@ -5,6 +5,7 @@ import frappe
 from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
 from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
+from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_return as make_delivery_note_return
 from frappe.tests import IntegrationTestCase
 from frappe.utils import flt, getdate, nowdate
 
@@ -273,7 +274,9 @@ class TestStockComptable(IntegrationTestCase):
 			credit_note.submit()
 		self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 10.0)
 
-	def test_credit_note_restores_stock_comptable_only(self):
+	def test_a_credit_note_is_made_from_the_delivery_note_return(self):
+		"""The goods come back through a BL return, then the credit note is made from it: the real
+		stock and the Stock Comptable go up together. Made from the invoice, it is refused."""
 		with self.change_settings(
 			"Trade Import Settings",
 			{"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1},
@@ -290,32 +293,25 @@ class TestStockComptable(IntegrationTestCase):
 			self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 5.0)
 			self.assertEqual(get_stock_comptable_qty(self.item_code, self.warehouse), 5.0)
 
-			credit_note = frappe.get_doc(
-				{
-					"doctype": "Sales Invoice",
-					"company": self.company,
-					"currency": self.currency,
-					"selling_price_list": self.price_list,
-					"customer": self.customer,
-					"posting_date": nowdate(),
-					"is_return": 1,
-					"return_against": si.name,
-					"items": [
-						{
-							"item_code": self.item_code,
-							"warehouse": self.warehouse,
-							"qty": -2,
-							"rate": 100,
-							"sales_invoice_item": si.items[0].name,
-							"delivery_note": dn.name,
-							"dn_detail": dn.items[0].name,
-						}
-					],
-				}
-			).insert()
+			from_invoice = make_sales_return(si.name)
+			from_invoice.items[0].qty = -2
+			with self.assertRaises(frappe.ValidationError) as caught:
+				from_invoice.insert()
+			self.assertIn("retour", str(caught.exception))
+
+			dn_return = make_delivery_note_return(dn.name)
+			dn_return.items[0].qty = -2
+			dn_return.insert()
+			dn_return.submit()
+			self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 7.0)
+			self.assertEqual(get_stock_comptable_qty(self.item_code, self.warehouse), 5.0)
+
+			credit_note = make_sales_invoice(dn_return.name)
+			self.assertTrue(credit_note.is_return)
+			credit_note.insert()
 			credit_note.submit()
 
-			self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 5.0)
+			self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 7.0)
 			self.assertEqual(get_stock_comptable_qty(self.item_code, self.warehouse), 7.0)
 
 	def test_negative_stock_comptable_blocked_when_disallowed(self):
