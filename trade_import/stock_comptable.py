@@ -280,27 +280,100 @@ def validate_sales_invoice(doc, method=None) -> None:
 
 
 def _validate_credit_note_from_returned_goods(doc) -> None:
-	"""A credit note for a stock article is made from a submitted delivery note return, so the goods
-	are back in the real stock when the credit note puts them back in the Stock Comptable. Made from
-	the invoice, or by hand, it would raise the Stock Comptable for goods the stock never got back.
-	Discounts and goods the client keeps are credited on a non-stock article."""
-	if _returns_stock_of_its_invoice(doc):
+	"""Goods come back through a delivery note return, then the credit note is made from the
+	invoice (« Return / Credit Note »): it names the invoice it corrects (printed on the avoir), and
+	ERPNext holds its quantities and prices to what was invoiced. A stock article is credited only
+	for the quantity of its delivery note line that a submitted return brought back, so the Stock
+	Comptable never goes up for goods the real stock did not get back. A credit note made by hand
+	or from the delivery note return names no invoice: refused. A discount, or goods the client
+	keeps, is credited on a non-stock article.
+
+	A credit note for an invoice that moved the stock itself brings the goods back the same way
+	(« Update stock » ticked), there being no delivery note to return."""
+	stock_rows = [row for row in doc.get("items") or [] if _is_stock_item(row.item_code)]
+	if not stock_rows:
 		return
-	for row in doc.get("items") or []:
-		if not _is_stock_item(row.item_code):
-			continue
-		returned = row.get("dn_detail") and frappe.db.get_value(
-			"Delivery Note", row.get("delivery_note"), ["is_return", "docstatus"], as_dict=True
-		)
-		if not (returned and cint(returned.is_return) and cint(returned.docstatus) == 1):
+	if _returns_stock_of_its_invoice(doc):
+		if not cint(doc.update_stock):
 			frappe.throw(
 				_(
-					"Ligne {0} : un avoir pour l'article {1} se fait depuis un bon de livraison de "
-					"retour validé (sur le retour : Créer > Facture de vente). Une remise, ou une "
-					"marchandise que le client garde, se fait par un avoir sur un article hors stock."
-				).format(row.idx, row.item_code),
+					"La facture {0} a mis à jour le stock elle-même : son avoir remet la marchandise "
+					"en stock de la même façon. Cochez « Mettre à jour le stock », ou créditez une "
+					"remise sur un article hors stock."
+				).format(doc.return_against),
 				title=_("Retour de marchandise requis"),
 			)
+		return
+	if not doc.get("return_against"):
+		frappe.throw(
+			_(
+				"Un avoir pour un article en stock se fait depuis la facture (Retour / Note de crédit), "
+				"une fois la marchandise revenue par un bon de livraison de retour : il cite ainsi la "
+				"facture d'origine. Une remise, ou une marchandise que le client garde, se fait par un "
+				"avoir sur un article hors stock."
+			),
+			title=_("Retour de marchandise requis"),
+		)
+
+	precision = _qty_precision()
+	asked: dict[str, float] = {}
+	for row in stock_rows:
+		if not row.get("dn_detail"):
+			frappe.throw(
+				_("Ligne {0} : l'article {1} n'a pas de ligne de bon de livraison à retourner.").format(
+					row.idx, row.item_code
+				),
+				title=_("Retour de marchandise requis"),
+			)
+		asked[row.dn_detail] = asked.get(row.dn_detail, 0) + abs(flt(row.stock_qty or row.qty))
+		available = _returned_qty(row.dn_detail) - _credited_qty(row.dn_detail, doc.name)
+		if flt(asked[row.dn_detail], precision) > flt(available, precision):
+			frappe.throw(
+				_(
+					"Ligne {0} : {1} {2} à créditer, mais {3} seulement est revenu par un bon de "
+					"livraison de retour et n'a pas encore d'avoir. Faites d'abord le retour de la "
+					"marchandise depuis le bon de livraison {4}."
+				).format(
+					row.idx,
+					flt(asked[row.dn_detail], precision),
+					row.item_code,
+					flt(max(available, 0), precision),
+					row.get("delivery_note") or "",
+				),
+				title=_("Retour de marchandise requis"),
+			)
+
+
+def _returned_qty(dn_detail: str) -> float:
+	"""Stock quantity of a delivery note line brought back by submitted delivery note returns."""
+	dn_item, dn = frappe.qb.DocType("Delivery Note Item"), frappe.qb.DocType("Delivery Note")
+	rows = (
+		frappe.qb.from_(dn_item)
+		.join(dn)
+		.on(dn.name == dn_item.parent)
+		.select(dn_item.stock_qty)
+		.where(dn_item.dn_detail == dn_detail)
+		.where(dn.is_return == 1)
+		.where(dn.docstatus == 1)
+	).run(pluck=True)
+	return sum(abs(flt(qty)) for qty in rows)
+
+
+def _credited_qty(dn_detail: str, exclude: str | None) -> float:
+	"""Stock quantity of a delivery note line already credited by other submitted credit notes."""
+	si_item, si = frappe.qb.DocType("Sales Invoice Item"), frappe.qb.DocType("Sales Invoice")
+	query = (
+		frappe.qb.from_(si_item)
+		.join(si)
+		.on(si.name == si_item.parent)
+		.select(si_item.stock_qty)
+		.where(si_item.dn_detail == dn_detail)
+		.where(si.is_return == 1)
+		.where(si.docstatus == 1)
+	)
+	if exclude:
+		query = query.where(si.name != exclude)
+	return sum(abs(flt(qty)) for qty in query.run(pluck=True))
 
 
 def _returns_stock_of_its_invoice(doc) -> bool:

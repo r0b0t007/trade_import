@@ -1,8 +1,9 @@
 // « Update stock » on sales invoices (trade_import.stock_comptable, CHW-109).
 //
 // While a delivery note is required before invoicing, goods leave through delivery notes and come
-// back through their returns, from which credit notes are made; the server refuses « Update stock »
-// on an invoice or a credit note (except a credit note for an invoice that moved the stock itself).
+// back through their returns, and credit notes are made from the invoice; the server refuses
+// « Update stock » on an invoice or a credit note (except a credit note for an invoice that moved
+// the stock itself).
 // The form hides it, except where it is ticked, so it can be unticked or kept.
 //
 // The switch comes with each page load (stock_comptable.extend_bootinfo).

@@ -267,16 +267,21 @@ class TestStockComptable(IntegrationTestCase):
 			with self.assertRaises(frappe.ValidationError) as caught:
 				standalone.insert()
 			self.assertIn("retour", str(caught.exception))
-			# the return of the old invoice brings its goods back the same way
+			# its return brings the goods back the same way, not as a mere discount
+			price_only = make_sales_return(legacy.name)
+			price_only.update_stock = 0
+			with self.assertRaises(frappe.ValidationError):
+				price_only.insert()
 			credit_note = make_sales_return(legacy.name)
 			self.assertTrue(credit_note.update_stock)
 			credit_note.insert()
 			credit_note.submit()
 		self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 10.0)
 
-	def test_a_credit_note_is_made_from_the_delivery_note_return(self):
-		"""The goods come back through a BL return, then the credit note is made from it: the real
-		stock and the Stock Comptable go up together. Made from the invoice, it is refused."""
+	def test_a_credit_note_is_made_from_the_invoice_once_the_goods_are_back(self):
+		"""The goods come back through a BL return, then the credit note is made from the invoice: it
+		names the invoice, and the real stock and the Stock Comptable go up together. Before the
+		return, beyond it, or made from the BL return, it is refused."""
 		with self.change_settings(
 			"Trade Import Settings",
 			{"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1},
@@ -290,14 +295,18 @@ class TestStockComptable(IntegrationTestCase):
 			si.insert()
 			si.submit()
 
-			self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 5.0)
-			self.assertEqual(get_stock_comptable_qty(self.item_code, self.warehouse), 5.0)
+			def credit_note(qty):
+				doc = make_sales_return(si.name)
+				doc.items[0].qty = -qty
+				return doc
 
-			from_invoice = make_sales_return(si.name)
-			from_invoice.items[0].qty = -2
-			with self.assertRaises(frappe.ValidationError) as caught:
-				from_invoice.insert()
-			self.assertIn("retour", str(caught.exception))
+			def refused(doc):
+				with self.assertRaises(frappe.ValidationError) as caught:
+					doc.insert()
+				self.assertIn("retour", str(caught.exception))
+
+			# nothing came back yet
+			refused(credit_note(2))
 
 			dn_return = make_delivery_note_return(dn.name)
 			dn_return.items[0].qty = -2
@@ -306,13 +315,18 @@ class TestStockComptable(IntegrationTestCase):
 			self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 7.0)
 			self.assertEqual(get_stock_comptable_qty(self.item_code, self.warehouse), 5.0)
 
-			credit_note = make_sales_invoice(dn_return.name)
-			self.assertTrue(credit_note.is_return)
-			credit_note.insert()
-			credit_note.submit()
+			# made from the BL return, it would name no invoice
+			refused(make_sales_invoice(dn_return.name))
+			# more than came back
+			refused(credit_note(3))
 
+			done = credit_note(2).insert()
+			done.submit()
+			self.assertEqual(done.return_against, si.name)
 			self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 7.0)
 			self.assertEqual(get_stock_comptable_qty(self.item_code, self.warehouse), 7.0)
+			# those two units have their credit note already
+			refused(credit_note(1))
 
 	def test_negative_stock_comptable_blocked_when_disallowed(self):
 		with self.change_settings(
