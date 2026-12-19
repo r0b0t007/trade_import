@@ -4,8 +4,9 @@
     ERPNext's General Ledger rows (opening, entries, total, closing), the ageing its receivable
     summary. Text from records is escaped (| e). Logical CSS properties (inline-start/end, start,
     end), so the page follows the direction of the language (Arabic, RTL), each after its plain
-    left/right form: ERPNext makes the PDFs of a statement batch with wkhtmltopdf, whose old WebKit
-    knows neither them nor flex. The header is a table for the same reason. -#}
+    left/right form or in an @supports block: ERPNext makes the PDFs of a statement batch with
+    wkhtmltopdf, whose old WebKit knows neither them nor flex. The header is a table for the same
+    reason. -#}
 {%- set currency = filters.presentation_currency -%}
 {%- set customer = filters.party[0] if filters.party else "" -%}
 {%- set customer_name = (filters.party_name[0] if filters.party_name else "") or customer -%}
@@ -34,7 +35,7 @@
 	.tic-releve h1 { margin: 0; font-size: 16pt; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; }
 	.tic-releve .tic-muted { color: #667085; }
 	.tic-releve .tic-label { font-size: 7pt; letter-spacing: 0.08em; text-transform: uppercase; color: #667085; }
-	.tic-releve .tic-client { min-width: 80mm; border: 0.3mm solid #d0d5dd; border-left: 1.2mm solid #1f2328; border-inline-start: 1.2mm solid #1f2328; border-radius: 1.5mm; padding: 3mm 4mm; }
+	.tic-releve .tic-client { min-width: 80mm; border: 0.3mm solid #d0d5dd; border-left: 1.2mm solid #1f2328; border-radius: 1.5mm; padding: 3mm 4mm; }
 	.tic-releve .tic-client-name { font-size: 10.5pt; font-weight: 700; margin: 0.8mm 0; }
 	.tic-releve table { width: 100%; border-collapse: collapse; }
 	.tic-releve thead { display: table-header-group; }
@@ -48,7 +49,13 @@
 	.tic-releve .tic-ageing { margin-top: 7mm; break-inside: avoid; page-break-inside: avoid; }
 	.tic-releve .tic-ageing th, .tic-releve .tic-ageing td { text-align: right; text-align: end; }
 	.tic-releve .tic-head td { padding: 0; border: 0; vertical-align: top; }
-	.tic-releve .tic-head td.tic-client-cell { width: 85mm; padding-left: 8mm; padding-inline-start: 8mm; }
+	.tic-releve .tic-head td.tic-client-cell { width: 88mm; padding-left: 8mm; }
+	/* Where logical properties exist, they replace the left-hand ones above, so that a right-to-left
+	   page does not get both sides. Old WebKit skips the whole block. */
+	@supports (border-inline-start: 0) {
+		.tic-releve .tic-client { border-left: 0.3mm solid #d0d5dd; border-inline-start: 1.2mm solid #1f2328; }
+		.tic-releve .tic-head td.tic-client-cell { padding-left: 0; padding-inline-start: 8mm; }
+	}
 	.tic-releve .tic-terms { margin-top: 6mm; }
 </style>
 <div class="tic-releve">

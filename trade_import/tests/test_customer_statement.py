@@ -44,9 +44,10 @@ class TestCustomerStatement(IntegrationTestCase):
 		frappe.db.rollback()
 		super().tearDown()
 
-	def _invoice(self, amount: float):
+	def _invoice(self, amount: float, **header):
 		invoice = frappe.get_doc(
 			{
+				**header,
 				"doctype": "Sales Invoice",
 				"company": self.company,
 				"customer": self.customer,
@@ -227,6 +228,46 @@ class TestCustomerStatement(IntegrationTestCase):
 				self.assertRaises(frappe.PermissionError, check, self.customer, self.company)
 			# every entry of the client is visible to an accountant without restriction
 			self.assertEqual(customer_statement._hidden_entries(self.customer, self.company), 0)
+
+	def test_hidden_entries_with_real_user_permissions(self):
+		"""No mock: a cost centre the accountant may not read hides the client's entry; a permission
+		on their own company hides nothing."""
+		# the client's ledger line carries the invoice's cost centre
+		self._invoice(100, cost_center=frappe.db.get_value("Company", self.company, "cost_center"))
+		accountant = make_user("rl-restreint@example.com", "Accounts User", case=self)
+		parent = frappe.db.get_value("Cost Center", {"company": self.company, "is_group": 1}, "name")
+		other = frappe.get_doc(
+			{
+				"doctype": "Cost Center",
+				"cost_center_name": "_Test RL Autre centre",
+				"company": self.company,
+				"parent_cost_center": parent,
+			}
+		).insert(ignore_permissions=True)
+		check = customer_statement._check_permission
+
+		own_company = frappe.get_doc(
+			{"doctype": "User Permission", "user": accountant, "allow": "Company", "for_value": self.company}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(user=accountant)
+		with as_user(accountant):
+			self.assertTrue(customer_statement.has_gl_entry_restrictions())
+			self.assertEqual(customer_statement._hidden_entries(self.customer, self.company), 0)
+			check(self.customer, self.company)
+
+		frappe.get_doc(
+			{
+				"doctype": "User Permission",
+				"user": accountant,
+				"allow": "Cost Center",
+				"for_value": other.name,
+			}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(user=accountant)
+		with as_user(accountant):
+			self.assertGreater(customer_statement._hidden_entries(self.customer, self.company), 0)
+			self.assertRaises(frappe.PermissionError, check, self.customer, self.company)
+		self.assertTrue(own_company.name)
 
 	def test_layout_file_is_copied_once(self):
 		customer_statement.sync_print_format_html()

@@ -17,6 +17,9 @@ without it asks accounting for the statement. A user whose permissions hide some
 entries (a cost centre, a project) is refused too: the balance would leave them out while the
 ageing counts them, and the client would get a statement that does not add up.
 
+Not covered: an entry posted to a finance book. ERPNext's General Ledger leaves it out here, as on
+its own statement, while the ageing counts it. Finance books are for depreciation, not for clients.
+
 The layout lives in the print format's .html file. Frappe reads that file when it prints a document,
 but ERPNext's statement reads the `html` field of the Print Format record, which a standard print
 format leaves empty: `sync_print_format_html` copies the file into the record after each migration
