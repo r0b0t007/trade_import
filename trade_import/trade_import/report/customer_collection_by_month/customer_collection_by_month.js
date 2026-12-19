@@ -51,7 +51,13 @@ frappe.query_reports["Customer Collection By Month"] = {
 			};
 			return `<span class="indicator-pill ${colours[state]}" title="${titles[state]}">${formatted}</span>`;
 		}
-		if (column.fieldname === "total" && data.customer) {
+		// the ledger is for the accounting roles: no link that would end on a refusal
+		const reads_ledger = frappe.user.has_role([
+			"Accounts User",
+			"Accounts Manager",
+			"Auditor",
+		]);
+		if (column.fieldname === "total" && data.customer && reads_ledger) {
 			return `<a href="#" class="tic-ledger" data-customer="${encodeURIComponent(
 				data.customer
 			)}">${formatted}</a>`;
@@ -60,17 +66,19 @@ frappe.query_reports["Customer Collection By Month"] = {
 	},
 
 	onload(report) {
-		// « Total encours » opens the client's ledger for the year
-		report.page.wrapper.on("click", "a.tic-ledger", (event) => {
-			event.preventDefault();
-			const year = report.get_filter_value("year");
-			frappe.set_route("query-report", "General Ledger", {
-				company: report.get_filter_value("company"),
-				party_type: "Customer",
-				party: [decodeURIComponent(event.currentTarget.dataset.customer)],
-				from_date: `${year}-01-01`,
-				to_date: `${year}-12-31`,
+		// « Total encours » opens the client's ledger from the start of the year to today, where
+		// the closing balance is the total. Bound once: the page is shared by every report.
+		report.page.wrapper
+			.off("click.tic_ledger")
+			.on("click.tic_ledger", "a.tic-ledger", (event) => {
+				event.preventDefault();
+				frappe.set_route("query-report", "General Ledger", {
+					company: report.get_filter_value("company"),
+					party_type: "Customer",
+					party: [decodeURIComponent(event.currentTarget.dataset.customer)],
+					from_date: `${report.get_filter_value("year")}-01-01`,
+					to_date: frappe.datetime.get_today(),
+				});
 			});
-		});
 	},
 };

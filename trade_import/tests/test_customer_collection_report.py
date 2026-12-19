@@ -6,8 +6,7 @@ from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_retu
 from frappe.tests import IntegrationTestCase, UnitTestCase
 from frappe.utils import flt, getdate, nowdate
 
-from trade_import import sales_controls
-from trade_import.tests.utils import _ensure_test_master_data
+from trade_import.tests.utils import _ensure_test_master_data, as_user, make_user
 from trade_import.trade_import.report.customer_collection_by_month import (
 	customer_collection_by_month as report,
 )
@@ -20,6 +19,50 @@ class TestMonthState(UnitTestCase):
 		self.assertEqual(report.month_state(100, 100, 2), report.UNPAID)
 		# rounding noise is not a debt
 		self.assertEqual(report.month_state(100, 0.004, 2), report.PAID)
+
+
+class TestBuildRows(UnitTestCase):
+	"""The columns, from ledger balances given by hand: cases a test site does not make easily."""
+
+	def _rows(self, vouchers, year=2026):
+		def voucher(party, date, amount, outstanding):
+			return frappe._dict(party=party, posting_date=date, amount=amount, outstanding=outstanding)
+
+		with (
+			patch.object(report, "voucher_balances", return_value=[voucher(*v) for v in vouchers]),
+			patch.object(report, "to_invoice_by_customer", return_value={}),
+			patch.object(frappe, "get_all", return_value=[]),
+		):
+			return {row.customer: row for row in report.build_rows("Société", year, None, 2)}
+
+	def test_year_boundaries(self):
+		row = self._rows(
+			[("A", "2025-12-31", 100, 100), ("A", "2026-01-01", 200, 200), ("A", "2026-12-31", 300, 50)]
+		)["A"]
+		self.assertEqual((row.previous, row.month_1, row.month_12), (100, 200, 50))
+		self.assertEqual((row.month_1_state, row.month_12_state), (report.UNPAID, report.PARTLY_PAID))
+		self.assertEqual(row.total, 350)
+
+	def test_cash_sale_is_paid_and_partly_paid_at_the_counter(self):
+		# the invoice charged 1000; what was paid on the invoice itself is not a charge
+		row = self._rows([("A", "2026-03-10", 1000, 0), ("A", "2026-04-10", 1000, 600)])["A"]
+		self.assertEqual((row.month_3, row.month_3_state), (0, report.PAID))
+		self.assertEqual((row.month_4, row.month_4_state), (600, report.PARTLY_PAID))
+
+	def test_credits_and_over_credited_invoice(self):
+		row = self._rows(
+			[
+				("A", "2026-02-01", 0, -500),  # a payment not allocated
+				("A", "2026-02-05", 1000, -400),  # an invoice credited for more than was left
+			]
+		)["A"]
+		self.assertEqual(row.credits, -900)
+		self.assertEqual((row.month_2, row.month_2_state), (0, report.PAID))
+		self.assertEqual(row.total, -900)
+
+	def test_largest_debt_first(self):
+		rows = self._rows([("A", "2026-02-01", 100, 100), ("B", "2026-02-01", 900, 900)])
+		self.assertEqual(list(rows), ["B", "A"])
 
 
 class TestCustomerCollectionReport(IntegrationTestCase):
@@ -158,6 +201,17 @@ class TestCustomerCollectionReport(IntegrationTestCase):
 		self.assertEqual(flt(before.month_6), 700)
 		self.assertEqual(flt(before.total), 700)
 
+	def test_a_payment_goes_to_the_month_of_its_invoice(self):
+		old = self._invoice(700, posting_date=self._previous_year_date())
+		self._pay(old, 300)  # paid today
+		row = self._run().rows[self.customer]
+		self.assertEqual(flt(row.previous), 400)
+		self.assertEqual(flt(row.get(self.month)), 0)
+		self.assertIsNone(row.get(f"{self.month}_state"))
+		before = self._run(year=self.year - 1).rows[self.customer]
+		self.assertEqual(flt(before.month_6), 400)
+		self.assertEqual(before.month_6_state, report.PARTLY_PAID)
+
 	# --- in the client's favour -----------------------------------------------------------------
 
 	def test_payment_not_allocated_is_an_advance(self):
@@ -168,7 +222,7 @@ class TestCustomerCollectionReport(IntegrationTestCase):
 		self.assertEqual(flt(row.credits), -50)
 		self.assertEqual(flt(row.total), -50)
 
-	def test_credit_note_lowers_what_is_left(self):
+	def test_credit_note_not_applied_is_an_avoir(self):
 		invoice = self._invoice(1000)
 		credit_note = make_sales_return(invoice.name)
 		credit_note.items[0].qty = -1
@@ -176,8 +230,11 @@ class TestCustomerCollectionReport(IntegrationTestCase):
 		credit_note.insert()
 		credit_note.submit()
 		row = self._run().rows[self.customer]
-		self.assertEqual(flt(row.total), 750)
+		# ERPNext keeps a credit note's amount on the credit note until it is applied to an invoice
 		self.assertEqual(flt(row[self.month]) + flt(row.credits), 750)
+		self.assertEqual(flt(row.total), 750)
+		self.assertIn(flt(row.credits), (-250, 0))
+		self.assertEqual(flt(row[self.month]), 1000 if flt(row.credits) else 750)
 
 	def test_total_is_the_receivable_balance_of_the_ledger(self):
 		self._invoice(1000)
@@ -220,6 +277,42 @@ class TestCustomerCollectionReport(IntegrationTestCase):
 		self.assertEqual(flt(row.to_invoice), 400)
 		self.assertEqual(flt(row.total), 0)
 
+	def test_returned_row_is_not_a_facturer(self):
+		from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_return
+
+		entry = frappe.get_doc(
+			{
+				"doctype": "Stock Entry",
+				"stock_entry_type": "Material Receipt",
+				"company": self.company,
+				"items": [
+					{"item_code": self.item_code, "t_warehouse": self.warehouse, "qty": 200, "basic_rate": 1}
+				],
+			}
+		).insert()
+		entry.submit()
+		with self.change_settings("Selling Settings", {"allow_multiple_items": 1}):
+			note = frappe.get_doc(
+				{
+					"doctype": "Delivery Note",
+					"company": self.company,
+					"customer": self.customer,
+					"currency": self.currency,
+					"selling_price_list": self.price_list,
+					"items": [
+						{"item_code": self.item_code, "qty": 10, "rate": 100, "warehouse": self.warehouse},
+						{"item_code": self.item_code, "qty": 100, "rate": 1, "warehouse": self.warehouse},
+					],
+				}
+			).insert()
+			note.submit()
+			back = make_sales_return(note.name)
+			back.items = [row for row in back.items if flt(row.rate) == 1]  # all of the cheap row
+			back.insert()
+			back.submit()
+		# 1100 delivered, 100 returned: 1000 left, whatever the share of the quantities returned
+		self.assertEqual(flt(self._run().rows[self.customer].to_invoice), 1000)
+
 	# --- filters and restriction ----------------------------------------------------------------
 
 	def test_customer_group_filter(self):
@@ -231,17 +324,60 @@ class TestCustomerCollectionReport(IntegrationTestCase):
 		).insert(ignore_permissions=True)
 		self.assertEqual(self._run(customer_group=other.name).rows, {})
 
-	def test_a_limited_salesperson_only_gets_their_clients(self):
+	def test_sales_person_filter_takes_the_people_under_a_group(self):
+		self._invoice(100)
+		root = (
+			frappe.get_doc({"doctype": "Sales Person", "sales_person_name": "_Test RC Équipe", "is_group": 1})
+			.insert(ignore_permissions=True)
+			.name
+		)
+		person = frappe.get_doc(
+			{
+				"doctype": "Sales Person",
+				"sales_person_name": "_Test RC Commercial",
+				"parent_sales_person": root,
+			}
+		).insert(ignore_permissions=True)
+		customer = frappe.get_doc("Customer", self.customer)
+		customer.append("sales_team", {"sales_person": person.name, "allocated_percentage": 100})
+		customer.save(ignore_permissions=True)
+		other = self._customer("_Test RC Client B")
+		self._invoice(200, customer=other)
+
+		for name in (person.name, root):
+			rows = self._run(sales_person=name).rows
+			self.assertIn(self.customer, rows)
+			self.assertNotIn(other, rows)
+
+	def test_a_user_only_gets_the_clients_they_can_read(self):
 		theirs = self._customer("_Test RC Client B")
 		self._invoice(100)
 		self._invoice(200, customer=theirs)
-		condition = f"`tabCustomer`.`name` = {frappe.db.escape(theirs)}"
-		with (
-			patch.object(sales_controls, "_is_limited", return_value=True),
-			patch.object(sales_controls, "_customer_in", return_value=condition),
-		):
+		user = make_user("rc-commercial@example.com", "Sales Manager", case=self)
+		frappe.get_doc(
+			{"doctype": "User Permission", "user": user, "allow": "Customer", "for_value": theirs}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(user=user)
+		with as_user(user):
 			rows = self._run().rows
 		self.assertEqual(list(rows), [theirs])
+
+	def test_a_limited_salesperson_only_gets_their_clients(self):
+		"""The rule of trade_import.sales_controls reaches the report through the list of clients."""
+		self._invoice(100)
+		role = "Sales Manager"
+		user = make_user("rc-limite@example.com", role, case=self)
+		with self.change_settings(
+			"Trade Import Settings", {"limiter_commerciaux": 1, "role_commercial_limite": role}
+		):
+			with as_user(user):
+				# no sales person of their own: no client
+				self.assertEqual(self._run().rows, {})
+
+	def test_report_is_not_given_to_every_salesperson(self):
+		roles = {row.role for row in frappe.get_doc("Report", "Customer Collection By Month").roles}
+		self.assertNotIn("Sales User", roles)
+		self.assertTrue({"Accounts User", "Accounts Manager", "Sales Manager"} <= roles)
 
 	def test_summary_and_help_text(self):
 		self._invoice(100)

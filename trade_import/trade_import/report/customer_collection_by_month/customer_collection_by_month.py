@@ -6,45 +6,40 @@ not a month-end balance of the past: a payment received in March for a January i
 January's cell.
 
 Read from the Payment Ledger, where ERPNext keeps what is left on every voucher, in the company's
-currency. So besides invoices it holds what was posted on the client by journal entry, and the
-client's total here is its receivable balance in the ledger, for the vouchers dated up to the end
-of the year chosen (later vouchers are left out of every column).
+currency (a foreign-currency balance at its booked rate until it is revalued). Only the vouchers
+dated up to the end of the year chosen are taken; later ones are left out of every column.
 
 - « Antérieur »: left to pay on vouchers dated before the year.
+- A month: left to pay on what was charged to the client that month. Mostly invoices; also a
+  journal entry that debits the client (an unpaid cheque put back on its account, a debt moved
+  from another account), a refund paid to the client, and an exchange-rate revaluation.
 - « Avances et avoirs »: what the client has in its favour and that is not applied to an invoice
-  yet (a payment not allocated, a credit note not applied), as a negative amount.
-- « Total encours »: Antérieur + the twelve months + Avances et avoirs.
-- « À facturer »: delivery notes submitted and not invoiced yet, taxes included. Not in the total:
-  nothing is posted for them. Worked out on the delivery note (grand total, less the part
-  invoiced, less the part returned), so an estimate on a note that is partly invoiced with rows
-  at different tax rates.
+  yet (a payment not allocated, a credit note not applied), as a negative amount. With ERPNext's
+  advances in a separate party account, they are here too.
+- « Total encours »: Antérieur + the twelve months + Avances et avoirs. For the current year, or
+  whenever no voucher of the client is dated after the year, it is the client's balance in the
+  General Ledger today. For a past year followed by other vouchers it is not a balance at any
+  date: it is what is left today on that year's and earlier vouchers.
+- « À facturer »: delivery notes dated up to the end of the year, submitted and not invoiced yet,
+  taxes included. Not in the total: nothing is posted for them. Row by row: the row's net amount,
+  less what was returned, less what is invoiced, with the note's own taxes on top.
 
-A salesperson limited to their own clients (trade_import.sales_controls) only gets those: a script
-report does not go through the permission rules of the list, the same condition is applied here.
+What the report cannot know: a cheque or an LCN entered as a payment settles its invoice the day
+it is received, not the day it is cashed, and the columns are by invoice date, not by due date.
+
+Who sees what: the clients the user can read, with the user permissions and the rule of a
+salesperson limited to their own clients (trade_import.sales_controls), as in the list of clients.
+A script report does not go through those rules by itself.
 """
 
 import frappe
 from frappe import _
 from frappe.query_builder import Case
-from frappe.query_builder.functions import Min, Sum
+from frappe.query_builder.functions import Coalesce, Min, Sum
 from frappe.utils import cint, flt, getdate, nowdate
 
-from trade_import import sales_controls
-
-MONTHS = (
-	"Janvier",
-	"Février",
-	"Mars",
-	"Avril",
-	"Mai",
-	"Juin",
-	"Juillet",
-	"Août",
-	"Septembre",
-	"Octobre",
-	"Novembre",
-	"Décembre",
-)
+# above this many clients the restriction is applied in Python rather than as an SQL list
+MAX_SQL_NAMES = 1000
 PAID, PARTLY_PAID, UNPAID = "paid", "partly_paid", "unpaid"
 
 
@@ -53,6 +48,8 @@ def execute(filters=None):
 	if not filters.get("company"):
 		frappe.throw(_("Choisissez une société."))
 	year = cint(filters.get("year")) or getdate(nowdate()).year
+	if not 1900 <= year <= 2200:
+		frappe.throw(_("Année invalide : {0}").format(year))
 	precision = frappe.get_precision("Sales Invoice", "outstanding_amount") or 2
 	customers = allowed_customers(filters)
 	rows = build_rows(filters.company, year, customers, precision)
@@ -78,9 +75,23 @@ def get_columns():
 		{"fieldname": "customer_name", "label": _("Nom du client"), "fieldtype": "Data", "width": 200},
 		{"fieldname": "previous", "label": _("Antérieur"), **currency},
 	]
+	months = (
+		_("Janvier"),
+		_("Février"),
+		_("Mars"),
+		_("Avril"),
+		_("Mai"),
+		_("Juin"),
+		_("Juillet"),
+		_("Août"),
+		_("Septembre"),
+		_("Octobre"),
+		_("Novembre"),
+		_("Décembre"),
+	)
 	columns += [
-		{"fieldname": f"month_{number}", "label": _(label), **currency}
-		for number, label in enumerate(MONTHS, start=1)
+		{"fieldname": f"month_{number}", "label": label, **currency}
+		for number, label in enumerate(months, start=1)
 	]
 	columns += [
 		{"fieldname": "credits", "label": _("Avances et avoirs"), **currency, "width": 140},
@@ -90,93 +101,122 @@ def get_columns():
 	return columns
 
 
-def allowed_customers(filters) -> list[str] | None:
-	"""The clients the filters and the user's restriction leave, or None for all of them."""
-	customer = frappe.qb.DocType("Customer")
-	query = frappe.qb.from_(customer).select(customer.name)
-	restricted = False
+def _tree(doctype: str, name: str) -> list[str]:
+	"""`name` and everything under it in a tree DocType."""
+	bounds = frappe.db.get_value(doctype, name, ["lft", "rgt"])
+	if not bounds:
+		return []
+	return frappe.get_all(doctype, filters={"lft": (">=", bounds[0]), "rgt": ("<=", bounds[1])}, pluck="name")
+
+
+def allowed_customers(filters) -> set[str] | None:
+	"""The clients the user can read that the filters leave, or None when that is every client."""
+	conditions = {}
 	if group := filters.get("customer_group"):
-		bounds = frappe.db.get_value("Customer Group", group, ["lft", "rgt"])
-		if not bounds:
-			return []
-		groups = frappe.get_all(
-			"Customer Group", filters={"lft": (">=", bounds[0]), "rgt": ("<=", bounds[1])}, pluck="name"
-		)
-		query = query.where(customer.customer_group.isin(groups))
-		restricted = True
-	names = None
-	if restricted:
-		names = set(query.run(pluck=True))
+		conditions["customer_group"] = ("in", _tree("Customer Group", group))
+	names = set(frappe.get_list("Customer", filters=conditions, pluck="name", limit=0))
 	if sales_person := filters.get("sales_person"):
-		team = set(
+		names &= set(
 			frappe.get_all(
 				"Sales Team",
-				filters={"parenttype": "Customer", "sales_person": sales_person},
+				filters={
+					"parenttype": "Customer",
+					"sales_person": ("in", _tree("Sales Person", sales_person)),
+				},
 				pluck="parent",
 			)
 		)
-		names = team if names is None else names & team
-	user = frappe.session.user
-	if sales_controls._is_limited(user):
-		own = set(
-			frappe.db.sql_list(
-				"select name from `tabCustomer` where "
-				+ sales_controls._customer_in("`tabCustomer`.`name`", user)
-			)
-		)
-		names = own if names is None else names & own
-	return None if names is None else sorted(names)
+	elif not conditions and len(names) == frappe.db.count("Customer"):
+		return None
+	return names
 
 
-def voucher_balances(company: str, year_end, customers: list[str] | None) -> list[frappe._dict]:
-	"""What is left on every voucher of the clients' receivable accounts: its own date, its own
-	amount and the balance after everything applied to it."""
+def _restrict(query, column, customers: set[str] | None):
+	if customers is not None and len(customers) <= MAX_SQL_NAMES:
+		return query.where(column.isin(sorted(customers)))
+	return query
+
+
+def voucher_balances(company: str, year_start, year_end, customers: set[str] | None) -> list[frappe._dict]:
+	"""What is left on every voucher of the clients' receivable accounts: its date, what it charged
+	the client and its balance after everything applied to it.
+
+	A voucher with no row of its own (an exchange-rate revaluation is posted against a voucher that
+	does not exist) takes the date of its first row and is its own charge. Settled vouchers dated
+	before the year are left out in SQL: they change no column."""
+	if customers is not None and not customers:
+		return []
 	ple = frappe.qb.DocType("Payment Ledger Entry")
 	own = (ple.voucher_type == ple.against_voucher_type) & (ple.voucher_no == ple.against_voucher_no)
+	posting_date = Coalesce(Min(Case().when(own, ple.posting_date)), Min(ple.posting_date))
+	outstanding = Sum(ple.amount)
 	query = (
 		frappe.qb.from_(ple)
 		.select(
 			ple.party,
 			ple.against_voucher_type,
 			ple.against_voucher_no,
-			Min(Case().when(own, ple.posting_date)).as_("posting_date"),
-			Sum(Case().when(own, ple.amount).else_(0)).as_("amount"),
-			Sum(ple.amount).as_("outstanding"),
+			posting_date.as_("posting_date"),
+			Sum(Case().when(own, 1).else_(0)).as_("own_rows"),
+			# what the voucher itself charged: a payment made on the invoice (cash sale, write-off)
+			# is also one of its own rows, and is not a charge
+			Sum(Case().when(own & (ple.amount > 0), ple.amount).else_(0)).as_("amount"),
+			outstanding.as_("outstanding"),
 		)
 		.where(ple.delinked == 0)
 		.where(ple.company == company)
 		.where(ple.party_type == "Customer")
 		.where(ple.account_type == "Receivable")
 		.groupby(ple.party, ple.against_voucher_type, ple.against_voucher_no)
+		.having(posting_date <= year_end)
+		.having((outstanding != 0) | (posting_date >= year_start))
 	)
+	rows = _restrict(query, ple.party, customers).run(as_dict=True)
 	if customers is not None:
-		if not customers:
-			return []
-		query = query.where(ple.party.isin(customers))
-	rows = query.run(as_dict=True)
-	# a voucher without a row of its own (applied to a voucher of another party account) has no date
-	return [row for row in rows if row.posting_date and getdate(row.posting_date) <= year_end]
+		rows = [row for row in rows if row.party in customers]
+	for row in rows:
+		if not row.own_rows:
+			row.amount = max(flt(row.outstanding), 0.0)
+	return rows
 
 
-def to_invoice_by_customer(company: str, customers: list[str] | None) -> dict[str, float]:
+def to_invoice_by_customer(company: str, year_end, customers: set[str] | None) -> dict[str, float]:
+	"""Delivery notes not invoiced yet, taxes included, row by row."""
+	if customers is not None and not customers:
+		return {}
 	note = frappe.qb.DocType("Delivery Note")
+	item = frappe.qb.DocType("Delivery Note Item")
 	query = (
 		frappe.qb.from_(note)
-		.select(note.customer, note.base_grand_total, note.per_billed, note.per_returned)
+		.join(item)
+		.on(item.parent == note.name)
+		.select(
+			note.customer,
+			note.conversion_rate,
+			note.base_net_total,
+			note.base_grand_total,
+			item.base_net_amount,
+			item.stock_qty,
+			item.returned_qty,
+			item.billed_amt,
+		)
 		.where(note.docstatus == 1)
 		.where(note.company == company)
 		.where(note.is_return == 0)
 		.where(note.status != "Closed")
 		.where(note.per_billed < 100)
+		.where(note.posting_date <= year_end)
 	)
-	if customers is not None:
-		if not customers:
-			return {}
-		query = query.where(note.customer.isin(customers))
 	totals: dict[str, float] = {}
-	for row in query.run(as_dict=True):
-		left = max(0.0, 100 - flt(row.per_billed) - flt(row.per_returned))
-		totals[row.customer] = totals.get(row.customer, 0.0) + flt(row.base_grand_total) * left / 100
+	for row in _restrict(query, note.customer, customers).run(as_dict=True):
+		if customers is not None and row.customer not in customers:
+			continue
+		kept = 1 - flt(row.returned_qty) / flt(row.stock_qty) if flt(row.stock_qty) else 1
+		left = flt(row.base_net_amount) * kept - flt(row.billed_amt) * flt(row.conversion_rate or 1)
+		if left <= 0:
+			continue
+		with_taxes = flt(row.base_grand_total) / flt(row.base_net_total) if flt(row.base_net_total) else 1
+		totals[row.customer] = totals.get(row.customer, 0.0) + left * with_taxes
 	return totals
 
 
@@ -186,7 +226,7 @@ def month_state(invoiced: float, left: float, precision: int) -> str:
 	return UNPAID if flt(left, precision) >= flt(invoiced, precision) else PARTLY_PAID
 
 
-def build_rows(company: str, year: int, customers: list[str] | None, precision: int) -> list[frappe._dict]:
+def build_rows(company: str, year: int, customers: set[str] | None, precision: int) -> list[frappe._dict]:
 	year_start, year_end = getdate(f"{year}-01-01"), getdate(f"{year}-12-31")
 	rows: dict[str, frappe._dict] = {}
 
@@ -197,7 +237,7 @@ def build_rows(company: str, year: int, customers: list[str] | None, precision: 
 			)
 		return rows[customer]
 
-	for voucher in voucher_balances(company, year_end, customers):
+	for voucher in voucher_balances(company, year_start, year_end, customers):
 		row = row_of(voucher.party)
 		left = flt(voucher.outstanding)
 		row.total += left
@@ -217,7 +257,7 @@ def build_rows(company: str, year: int, customers: list[str] | None, precision: 
 		row[key] = flt(row.get(key)) + left
 		row.invoiced[key] = flt(row.invoiced.get(key)) + flt(voucher.amount)
 
-	for customer, amount in to_invoice_by_customer(company, customers).items():
+	for customer, amount in to_invoice_by_customer(company, year_end, customers).items():
 		row_of(customer).to_invoice = amount
 
 	names = dict(
