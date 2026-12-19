@@ -2,8 +2,10 @@
     For « Process Statement Of Accounts » on the report General Ledger, and for the « Relevé de
     compte » button of the client form (trade_import.customer_statement). Layout only: the rows are
     ERPNext's General Ledger rows (opening, entries, total, closing), the ageing its receivable
-    summary. Text from records is escaped (| e). Logical CSS properties only (inline-start/end), so
-    the page follows the direction of the language (Arabic, RTL). -#}
+    summary. Text from records is escaped (| e). Logical CSS properties (inline-start/end, start,
+    end), so the page follows the direction of the language (Arabic, RTL), each after its plain
+    left/right form: ERPNext makes the PDFs of a statement batch with wkhtmltopdf, whose old WebKit
+    knows neither them nor flex. The header is a table for the same reason. -#}
 {%- set currency = filters.presentation_currency -%}
 {%- set customer = filters.party[0] if filters.party else "" -%}
 {%- set customer_name = (filters.party_name[0] if filters.party_name else "") or customer -%}
@@ -28,23 +30,25 @@
 <style>
 	.tic-releve { font-family: "Inter", "Helvetica Neue", Arial, sans-serif; font-size: 9pt; color: #1f2328; line-height: 1.4; }
 	.tic-releve * { box-sizing: border-box; }
-	.tic-releve .tic-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8mm; margin-bottom: 5mm; }
+	.tic-releve .tic-head { width: 100%; margin-bottom: 5mm; }
 	.tic-releve h1 { margin: 0; font-size: 16pt; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; }
 	.tic-releve .tic-muted { color: #667085; }
 	.tic-releve .tic-label { font-size: 7pt; letter-spacing: 0.08em; text-transform: uppercase; color: #667085; }
-	.tic-releve .tic-client { min-width: 80mm; border: 0.3mm solid #d0d5dd; border-inline-start: 1.2mm solid #1f2328; border-radius: 1.5mm; padding: 3mm 4mm; }
+	.tic-releve .tic-client { min-width: 80mm; border: 0.3mm solid #d0d5dd; border-left: 1.2mm solid #1f2328; border-inline-start: 1.2mm solid #1f2328; border-radius: 1.5mm; padding: 3mm 4mm; }
 	.tic-releve .tic-client-name { font-size: 10.5pt; font-weight: 700; margin: 0.8mm 0; }
 	.tic-releve table { width: 100%; border-collapse: collapse; }
 	.tic-releve thead { display: table-header-group; }
 	.tic-releve tr { break-inside: avoid; page-break-inside: avoid; }
-	.tic-releve th { text-align: start; font-size: 7.5pt; letter-spacing: 0.04em; text-transform: uppercase; padding: 1.8mm 2mm; border-bottom: 0.5mm solid #1f2328; }
+	.tic-releve th { text-align: left; text-align: start; font-size: 7.5pt; letter-spacing: 0.04em; text-transform: uppercase; padding: 1.8mm 2mm; border-bottom: 0.5mm solid #1f2328; }
 	.tic-releve td { padding: 1.5mm 2mm; border-bottom: 0.2mm solid #e4e7ec; vertical-align: top; }
-	.tic-releve .tic-num { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+	.tic-releve .tic-num { text-align: right; text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
 	.tic-releve .tic-summary td { background: #f5f6f8; font-weight: 600; }
 	.tic-releve .tic-closing td { border-top: 0.5mm solid #1f2328; border-bottom: 0; font-size: 10pt; font-weight: 700; }
 	.tic-releve .tic-note { margin-top: 2mm; }
 	.tic-releve .tic-ageing { margin-top: 7mm; break-inside: avoid; page-break-inside: avoid; }
-	.tic-releve .tic-ageing th, .tic-releve .tic-ageing td { text-align: end; }
+	.tic-releve .tic-ageing th, .tic-releve .tic-ageing td { text-align: right; text-align: end; }
+	.tic-releve .tic-head td { padding: 0; border: 0; vertical-align: top; }
+	.tic-releve .tic-head td.tic-client-cell { width: 85mm; padding-left: 8mm; padding-inline-start: 8mm; }
 	.tic-releve .tic-terms { margin-top: 6mm; }
 </style>
 <div class="tic-releve">
@@ -59,16 +63,16 @@
 		{% endif %}
 	</div>
 
-	<div class="tic-head">
-		<div>
+	<table class="tic-head"><tr>
+		<td>
 			<h1>{{ _("Relevé de compte") }}</h1>
 			<p>{{ _("Du {0} au {1}").format(frappe.format(filters.from_date, "Date"), frappe.format(filters.to_date, "Date")) }}</p>
 			<p class="tic-muted">
 				{{ _("Édité le {0}").format(frappe.format(frappe.utils.nowdate(), "Date")) }}
 				{%- if currency %} · {{ _("Montants en {0}").format(currency | e) }}{% endif %}
 			</p>
-		</div>
-		<div class="tic-client">
+		</td>
+		<td class="tic-client-cell"><div class="tic-client">
 			<div class="tic-label">{{ _("Client") }}</div>
 			<div class="tic-client-name">{{ customer_name | e }}</div>
 			{% if customer_name != customer %}<div class="tic-muted">{{ customer | e }}</div>{% endif %}
@@ -78,8 +82,8 @@
 					{%- if value %}<div>{{ _(meta.get_label(fieldname)) | e }} : {{ value | e }}</div>{% endif -%}
 				{%- endif -%}
 			{%- endfor %}
-		</div>
-	</div>
+		</div></td>
+	</tr></table>
 
 	<table>
 		<thead>
@@ -95,7 +99,7 @@
 		<tbody>
 		{% for row in data %}
 			{% if row.posting_date %}
-			{%- set running.balance = running.balance + (row.debit or 0) - (row.credit or 0) -%}
+			{%- set running.balance = frappe.utils.flt(running.balance + (row.debit or 0) - (row.credit or 0), 9) -%}
 			<tr>
 				<td style="white-space: nowrap">{{ frappe.format(row.posting_date, "Date") }}</td>
 				<td>{{ piece(row) }}</td>

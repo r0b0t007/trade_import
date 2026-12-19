@@ -184,6 +184,58 @@ class TestCustomerStatement(IntegrationTestCase):
 				# limited to their own clients, and not on this client's sales team
 				self.assertRaises(frappe.PermissionError, check, self.customer, self.company)
 
+	def test_company_the_user_may_not_read_is_refused(self):
+		self._invoice(100)
+		accountant = make_user("rl-comptable@example.com", "Accounts User", case=self)
+		other = frappe.db.get_value("Company", {"name": ("!=", self.company)}, "name") or (
+			frappe.get_doc(
+				{
+					"doctype": "Company",
+					"company_name": "_Test RL Autre Société",
+					"abbr": "TRLA",
+					"default_currency": self.currency,
+					"country": frappe.db.get_value("Company", self.company, "country"),
+				}
+			)
+			.insert(ignore_permissions=True)
+			.name
+		)
+		frappe.get_doc(
+			{"doctype": "User Permission", "user": accountant, "allow": "Company", "for_value": other}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(user=accountant)
+		with as_user(accountant):
+			self.assertRaises(
+				frappe.PermissionError, customer_statement._check_permission, self.customer, self.company
+			)
+
+	def test_user_whose_permissions_hide_some_entries_is_refused(self):
+		self._invoice(100)
+		accountant = make_user("rl-comptable@example.com", "Accounts User", case=self)
+		check = customer_statement._check_permission
+		with as_user(accountant):
+			# a restriction that hides nothing of this client lets the statement through
+			with (
+				patch.object(customer_statement, "has_gl_entry_restrictions", return_value=True),
+				patch.object(customer_statement, "_hidden_entries", return_value=0),
+			):
+				check(self.customer, self.company)
+			with (
+				patch.object(customer_statement, "has_gl_entry_restrictions", return_value=True),
+				patch.object(customer_statement, "_hidden_entries", return_value=2),
+			):
+				self.assertRaises(frappe.PermissionError, check, self.customer, self.company)
+			# every entry of the client is visible to an accountant without restriction
+			self.assertEqual(customer_statement._hidden_entries(self.customer, self.company), 0)
+
+	def test_layout_file_is_copied_once(self):
+		customer_statement.sync_print_format_html()
+		with patch.object(frappe.db, "set_value") as set_value:
+			customer_statement.sync_print_format_html()
+		set_value.assert_not_called()
+		print_format = frappe.get_doc("Print Format", customer_statement.PRINT_FORMAT)
+		self.assertIn("@page", print_format.css)
+
 	def test_download_as_an_accountant(self):
 		invoice = self._invoice(100)
 		accountant = make_user("rl-comptable@example.com", "Accounts User", case=self)

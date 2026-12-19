@@ -13,7 +13,9 @@ Permissions: the user needs to read the client, so a salesperson limited to thei
 (trade_import.sales_controls) only gets theirs, the company, and the General Ledger's entries
 (GL Entry: the accounting roles). ERPNext's General Ledger applies the user's own permissions to
 the rows, so the button asks for that right up front instead of ending on a refusal. A salesperson
-without it asks accounting for the statement.
+without it asks accounting for the statement. A user whose permissions hide some of the client's
+entries (a cost centre, a project) is refused too: the balance would leave them out while the
+ageing counts them, and the client would get a statement that does not add up.
 
 The layout lives in the print format's .html file. Frappe reads that file when it prints a document,
 but ERPNext's statement reads the `html` field of the Print Format record, which a standard print
@@ -36,6 +38,7 @@ from erpnext.accounts.doctype.process_statement_of_accounts.process_statement_of
 )
 from erpnext.accounts.party import get_party_account_currency
 from erpnext.accounts.report.general_ledger.general_ledger import execute as general_ledger
+from erpnext.accounts.report.utils import has_gl_entry_restrictions
 from frappe import _
 from frappe.utils import get_first_day, getdate, nowdate
 from frappe.utils.pdf import get_chrome_pdf
@@ -109,6 +112,22 @@ def _check_permission(customer: str, company: str) -> None:
 	frappe.has_permission("Customer", "read", doc=customer, throw=True)
 	frappe.has_permission("Company", "read", doc=company, throw=True)
 	frappe.has_permission("GL Entry", "read", throw=True)
+	if has_gl_entry_restrictions() and _hidden_entries(customer, company):
+		raise frappe.PermissionError(
+			_(
+				"Votre accès au grand livre est restreint (centre de coût, projet…) et ne couvre pas"
+				" toutes les écritures de ce client : le relevé serait incomplet. Demandez-le à un"
+				" utilisateur de la comptabilité sans cette restriction."
+			)
+		)
+
+
+def _hidden_entries(customer: str, company: str) -> int:
+	"""How many of the client's ledger entries the user's own permissions hide. ERPNext's General
+	Ledger leaves those out of the balance, while the ageing below it counts everything."""
+	filters = {"party_type": "Customer", "party": customer, "company": company, "is_cancelled": 0}
+	visible = frappe.get_list("GL Entry", filters=filters, pluck="name", limit=0)
+	return frappe.db.count("GL Entry", filters) - len(visible)
 
 
 def _dates(from_date, to_date) -> tuple:
