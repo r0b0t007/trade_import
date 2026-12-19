@@ -2,6 +2,7 @@ import importlib.util
 from unittest.mock import patch
 
 import frappe
+from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
 from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
 from frappe.tests import IntegrationTestCase
@@ -233,6 +234,44 @@ class TestStockComptable(IntegrationTestCase):
 				}
 			)
 			self.assertRaises(frappe.ValidationError, direct_with_stock.insert)
+
+	def test_credit_notes_never_update_stock_except_to_undo_their_invoice(self):
+		def invoice(**values):
+			return frappe.get_doc(
+				{
+					"doctype": "Sales Invoice",
+					"company": self.company,
+					"currency": self.currency,
+					"selling_price_list": self.price_list,
+					"customer": self.customer,
+					"posting_date": nowdate(),
+					"items": [
+						{"item_code": self.item_code, "warehouse": self.warehouse, "qty": 3, "rate": 100}
+					],
+					**values,
+				}
+			)
+
+		on = {"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1}
+		self._receive_stock(10)
+		# an invoice that moved the stock itself, before the rule
+		with self.change_settings("Trade Import Settings", {**on, "require_delivery_note_before_invoice": 0}):
+			legacy = invoice(update_stock=1).insert()
+			legacy.submit()
+		self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 7.0)
+		with self.change_settings("Trade Import Settings", on):
+			# a credit note made by hand cannot move goods: they come back through a delivery note return
+			standalone = invoice(is_return=1, update_stock=1)
+			standalone.items[0].qty = -1
+			with self.assertRaises(frappe.ValidationError) as caught:
+				standalone.insert()
+			self.assertIn("retour", str(caught.exception))
+			# the return of the old invoice brings its goods back the same way
+			credit_note = make_sales_return(legacy.name)
+			self.assertTrue(credit_note.update_stock)
+			credit_note.insert()
+			credit_note.submit()
+		self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 10.0)
 
 	def test_credit_note_restores_stock_comptable_only(self):
 		with self.change_settings(

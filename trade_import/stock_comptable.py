@@ -248,8 +248,10 @@ def validate_sales_invoice(doc, method=None) -> None:
 	if cint(doc.is_debit_note):
 		return
 	# Goods leave through a delivery note and come back through its return: an invoice or a credit
-	# note that updated the stock as well would move them twice.
-	if cint(doc.update_stock):
+	# note that updated the stock as well would move them twice. A credit note for an invoice that
+	# moved the stock itself (made before the rule, or a POS invoice) brings it back the same way,
+	# as ERPNext requires.
+	if cint(doc.update_stock) and not _returns_stock_of_its_invoice(doc):
 		frappe.throw(
 			_(
 				"La mise à jour du stock sur une facture ou un avoir est interdite lorsque le bon de "
@@ -276,8 +278,18 @@ def validate_sales_invoice(doc, method=None) -> None:
 			)
 
 
-def boot_session(bootinfo) -> None:
-	"""The two switches the sales invoice form follows (public/js/sales_invoice.js)."""
+def _returns_stock_of_its_invoice(doc) -> bool:
+	return bool(
+		cint(doc.is_return)
+		and doc.get("return_against")
+		and cint(frappe.db.get_value("Sales Invoice", doc.return_against, "update_stock"))
+	)
+
+
+def extend_bootinfo(bootinfo) -> None:
+	"""The two switches the sales invoice form follows (public/js/sales_invoice.js). Run on every
+	page load, not only when the session's boot is cached, so a change of setting reaches the form
+	at the next page load."""
 	bootinfo.trade_import_invoice_stock = {
 		"delivery_note_required": is_delivery_note_required(),
 		"stock_comptable": is_stock_comptable_enabled(),

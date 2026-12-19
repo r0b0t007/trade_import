@@ -209,10 +209,11 @@ class TestStockComptableIntegrity(IntegrationTestCase):
 		with self.change_settings(SETTINGS, {**ON, "require_delivery_note_before_invoice": 0}):
 			stock_comptable.validate_sales_invoice(invoice(update_stock=1, is_return=1))
 
-	def test_the_invoice_form_gets_the_switches_from_the_session(self):
+	def test_the_invoice_form_gets_the_switches_at_each_page_load(self):
+		self.assertIn("trade_import.stock_comptable.extend_bootinfo", frappe.get_hooks("extend_bootinfo"))
 		bootinfo = frappe._dict()
 		with self.change_settings(SETTINGS, {**ON, "require_delivery_note_before_invoice": 1}):
-			stock_comptable.boot_session(bootinfo)
+			stock_comptable.extend_bootinfo(bootinfo)
 		self.assertEqual(
 			bootinfo.trade_import_invoice_stock, {"delivery_note_required": True, "stock_comptable": True}
 		)

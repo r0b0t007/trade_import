@@ -143,8 +143,9 @@ doctype_js = {
 	"Customer": "public/js/customer_prices.js",
 	"Item Price": "public/js/item_price.js",
 }
-# The sales invoice form reads the Stock Comptable switches from the session (stock_comptable.boot_session).
-boot_session = "trade_import.stock_comptable.boot_session"
+# The sales invoice form reads the Stock Comptable switches at each page load
+# (stock_comptable.extend_bootinfo).
+extend_bootinfo = "trade_import.stock_comptable.extend_bootinfo"
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_kanban_js = {"doctype" : "public/js/doctype_kanban.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
