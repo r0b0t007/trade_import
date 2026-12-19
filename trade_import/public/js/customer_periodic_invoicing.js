@@ -40,8 +40,10 @@ frappe.ui.form.on("Customer", {
 							company: values.company,
 						})
 						.then((result) => {
-							const skipped = result.skipped.map(
-								(row) => `${row.delivery_note} (${row.sales_invoice})`
+							const skipped = result.skipped.map((row) =>
+								row.sales_invoice
+									? `${row.delivery_note} (${row.sales_invoice})`
+									: row.delivery_note
 							);
 							if (skipped.length) {
 								frappe.msgprint({

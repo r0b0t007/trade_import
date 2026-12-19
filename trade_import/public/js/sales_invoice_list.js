@@ -1,11 +1,12 @@
 // « Facturer les BL des clients périodiques » on the list of sales invoices
 // (trade_import.periodic_invoicing, CHW-388): one draft invoice per « Périodique » client from its
-// delivery notes not invoiced yet. Added to ERPNext's own list settings, which stay as they are.
+// delivery notes not invoiced yet, made by a background job. Added to ERPNext's own list settings, which stay as they are.
 
 (() => {
 	const settings = (frappe.listview_settings["Sales Invoice"] =
 		frappe.listview_settings["Sales Invoice"] || {});
 	const erpnext_onload = settings.onload;
+	const BATCH_EVENT = "trade_import_periodic_invoices";
 
 	const show_result = (results) => {
 		if (!results.length) {
@@ -44,6 +45,12 @@
 	settings.onload = function (listview) {
 		if (erpnext_onload) erpnext_onload.call(this, listview);
 		if (!frappe.model.can_create("Sales Invoice")) return;
+		// the batch is a background job: its result comes back to the user who started it
+		frappe.realtime.off(BATCH_EVENT);
+		frappe.realtime.on(BATCH_EVENT, (data) => {
+			show_result(data.results || []);
+			listview.refresh();
+		});
 		listview.page.add_menu_item(__("Facturer les BL des clients périodiques"), () => {
 			frappe.prompt(
 				[
@@ -80,9 +87,21 @@
 				(values) =>
 					frappe
 						.xcall("trade_import.periodic_invoicing.make_periodic_invoices", values)
-						.then((results) => {
-							show_result(results);
-							listview.refresh();
+						.then((answer) => {
+							if (!answer.queued) {
+								frappe.msgprint(
+									__(
+										"Une facturation périodique de cette société est déjà en cours."
+									)
+								);
+								return;
+							}
+							frappe.show_alert({
+								message: __(
+									"Facturation périodique lancée. Le résultat s'affichera ici à la fin."
+								),
+								indicator: "blue",
+							});
 						}),
 				__("Facturer les BL des clients périodiques"),
 				__("Créer les factures")

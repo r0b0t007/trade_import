@@ -23,7 +23,11 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 			self.item_code,
 			self.customer,
 		) = _ensure_test_master_data()
-		frappe.db.set_value("Customer", self.customer, "mode_facturation", periodic_invoicing.PERIODIC)
+		frappe.db.set_value(
+			"Customer",
+			self.customer,
+			{"mode_facturation": periodic_invoicing.PERIODIC, "periode_facturation": "Mensuelle"},
+		)
 		frappe.clear_document_cache("Customer", self.customer)
 		self._receive_stock(100)
 
@@ -61,7 +65,9 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 					"territory": source.territory,
 				}
 			).insert(ignore_permissions=True)
-		frappe.db.set_value("Customer", OTHER_CUSTOMER, "mode_facturation", mode)
+		frappe.db.set_value(
+			"Customer", OTHER_CUSTOMER, {"mode_facturation": mode, "periode_facturation": "Mensuelle"}
+		)
 		frappe.clear_document_cache("Customer", OTHER_CUSTOMER)
 		return OTHER_CUSTOMER
 
@@ -184,7 +190,7 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 		mine = self._deliver(4)
 		self._deliver(3, customer=per_delivery)
 
-		results = periodic_invoicing.make_periodic_invoices(company=self.company)
+		results = periodic_invoicing.run_periodic_invoices(company=self.company)
 		ours = [result for result in results if result.customer in (self.customer, per_delivery)]
 		self.assertEqual([result.customer for result in ours], [self.customer])
 		self.assertEqual(ours[0].delivery_notes, [mine.name])
@@ -197,9 +203,9 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 		self._deliver(4)
 		self._deliver(3, customer=other)
 
-		weekly = periodic_invoicing.make_periodic_invoices(company=self.company, periode="Hebdomadaire")
+		weekly = periodic_invoicing.run_periodic_invoices(company=self.company, periode="Hebdomadaire")
 		self.assertEqual([r.customer for r in weekly if r.customer in (self.customer, other)], [other])
-		everyone = periodic_invoicing.make_periodic_invoices(company=self.company)
+		everyone = periodic_invoicing.run_periodic_invoices(company=self.company)
 		by_customer = {r.customer: r for r in everyone}
 		self.assertEqual(len(by_customer[self.customer].invoices), 1)
 		# the weekly client's note is on the draft of the first run
@@ -220,7 +226,7 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 
 		frappe.clear_messages()
 		with patch.object(periodic_invoicing, "_make_invoice", side_effect=refuse_one):
-			results = periodic_invoicing.make_periodic_invoices(company=self.company)
+			results = periodic_invoicing.run_periodic_invoices(company=self.company)
 		by_customer = {r.customer: r for r in results}
 		self.assertEqual(by_customer[other].error, "Facture refusée")
 		self.assertEqual(by_customer[other].invoices, [])
@@ -241,7 +247,7 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 			return real(customer, *args)
 
 		with patch.object(periodic_invoicing, "_invoice_customer", side_effect=deny_one):
-			results = periodic_invoicing.make_periodic_invoices(company=self.company)
+			results = periodic_invoicing.run_periodic_invoices(company=self.company)
 		by_customer = {r.customer: r for r in results}
 		self.assertEqual(by_customer[other].error, "Non autorisé")
 		self.assertEqual(len(by_customer[self.customer].invoices), 1)
@@ -371,13 +377,108 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 
 	def test_invoice_date_and_due_date(self):
 		self._deliver(4)
-		date = add_days(nowdate(), -2)
+		date = add_days(nowdate(), 2)
 		result = periodic_invoicing.make_periodic_invoice(
 			self.customer, company=self.company, posting_date=date
 		)
 		invoice = frappe.get_doc("Sales Invoice", result.invoices[0])
 		self.assertEqual(str(invoice.posting_date), date)
 		self.assertEqual(str(invoice.due_date), date)
+
+	def test_invoice_date_before_a_delivery_note_is_refused(self):
+		self._deliver(4)
+		self.assertRaises(
+			frappe.ValidationError,
+			periodic_invoicing.make_periodic_invoice,
+			self.customer,
+			company=self.company,
+			posting_date=add_days(nowdate(), -2),
+		)
+
+	def test_fixed_charge_already_invoiced_is_taken_off_the_invoice(self):
+		started = self._deliver_with(10, taxes=[self._transport(50)])
+		partial = make_sales_invoice(started.name)
+		partial.items[0].qty = 3
+		partial.flags.periodic_invoicing = True
+		partial.insert()
+		partial.submit()
+
+		invoice = frappe.get_doc("Sales Invoice", self._invoice().invoices[0])
+		# the only note's transport is on its first invoice: no line at 0.00 here
+		self.assertEqual(len(invoice.taxes), 0)
+		self.assertEqual(flt(invoice.grand_total), 700)
+
+	def test_fixed_charge_is_charged_when_the_first_invoice_was_cancelled(self):
+		started = self._deliver_with(10, taxes=[self._transport(50)])
+		partial = make_sales_invoice(started.name)
+		partial.items[0].qty = 3
+		partial.flags.periodic_invoicing = True
+		partial.insert()
+		partial.submit()
+		partial.cancel()
+
+		invoice = frappe.get_doc("Sales Invoice", self._invoice().invoices[0])
+		self.assertEqual(flt(invoice.taxes[0].tax_amount), 50)
+		self.assertEqual(flt(invoice.grand_total), 1050)
+
+	def test_delivery_notes_of_different_projects_or_shipping_rules_do_not_share_an_invoice(self):
+		rows = [
+			frappe._dict(name="A", currency="MAD", conversion_rate=1, project="P1"),
+			frappe._dict(name="B", currency="MAD", conversion_rate=1, project="P2"),
+			frappe._dict(name="C", currency="MAD", conversion_rate=1, project="P1"),
+			frappe._dict(name="D", currency="MAD", conversion_rate=1, project="P1", shipping_rule="R"),
+		]
+		keys = periodic_invoicing._group_keys(rows)
+		self.assertEqual(keys["A"], keys["C"])
+		self.assertEqual(len({keys["A"], keys["B"], keys["D"]}), 3)
+
+	# --- the batch as a background job, the period ---------------------------------------------
+
+	def test_batch_is_queued_once_per_company(self):
+		with patch.object(frappe, "enqueue", return_value=object()) as enqueue:
+			answer = periodic_invoicing.make_periodic_invoices(company=self.company, periode="Mensuelle")
+		self.assertEqual(answer, {"queued": True})
+		kwargs = enqueue.call_args.kwargs
+		self.assertEqual(enqueue.call_args.args[0], "trade_import.periodic_invoicing.run_periodic_invoices")
+		self.assertEqual(kwargs["queue"], "long")
+		self.assertTrue(kwargs["deduplicate"])
+		self.assertIn(self.company, kwargs["job_id"])
+		self.assertEqual((kwargs["company"], kwargs["periode"]), (self.company, "Mensuelle"))
+		self.assertEqual(kwargs["notify"], frappe.session.user)
+		# a batch of the company already waiting or running: nothing is queued
+		with patch.object(frappe, "enqueue", return_value=None):
+			self.assertEqual(
+				periodic_invoicing.make_periodic_invoices(company=self.company), {"queued": False}
+			)
+
+	def test_batch_sends_its_result_to_who_started_it(self):
+		self._deliver(4)
+		with patch.object(frappe, "publish_realtime") as publish:
+			results = periodic_invoicing.run_periodic_invoices(company=self.company, notify="Administrator")
+		ours = [call for call in publish.call_args_list if call.args[0] == periodic_invoicing.BATCH_EVENT]
+		self.assertEqual(len(ours), 1)
+		self.assertEqual(ours[0].args[1], {"results": results})
+		self.assertEqual(ours[0].kwargs["user"], "Administrator")
+		self.assertTrue(ours[0].kwargs["after_commit"])
+		# and a notification, found later or without a realtime connection
+		notification = frappe.get_last_doc("Notification Log", {"for_user": "Administrator"})
+		self.assertEqual(notification.subject, "Facturation périodique terminée")
+		self.assertIn("facture(s) en brouillon", notification.email_content)
+
+	def test_a_periodic_client_needs_its_period(self):
+		customer = frappe.get_doc("Customer", self.customer)
+		customer.periode_facturation = None
+		self.assertRaises(frappe.ValidationError, periodic_invoicing.validate_billing_mode, customer)
+		customer.periode_facturation = "Hebdomadaire"
+		periodic_invoicing.validate_billing_mode(customer)
+		customer.mode_facturation = "À la livraison"
+		customer.periode_facturation = None
+		periodic_invoicing.validate_billing_mode(customer)
+		# and the rule runs whenever a client is saved
+		self.assertIn(
+			"trade_import.periodic_invoicing.validate_billing_mode",
+			frappe.get_hooks("doc_events")["Customer"]["validate"],
+		)
 
 	# --- warning on a hand-made invoice ---------------------------------------------------------
 
@@ -434,7 +535,7 @@ class TestPeriodicInvoicing(IntegrationTestCase):
 		):
 			with as_user(seller):
 				self.assertRaises(frappe.PermissionError, self._invoice)
-				self.assertEqual(periodic_invoicing.make_periodic_invoices(company=self.company), [])
+				self.assertEqual(periodic_invoicing.run_periodic_invoices(company=self.company), [])
 
 	# --- credit limit (CHW-392) -----------------------------------------------------------------
 

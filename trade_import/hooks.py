@@ -296,6 +296,8 @@ doc_events = {
 	},
 	"Customer": {
 		"before_insert": "trade_import.sales_controls.add_sales_person_to_new_customer",
+		# a « Périodique » client has its period (trade_import.periodic_invoicing)
+		"validate": "trade_import.periodic_invoicing.validate_billing_mode",
 	},
 	# Buying prices hidden with supplier payments; client prices: end date, length, below-standard
 	# approval, standard prices kept to their role (and Stock Settings' auto prices off).
