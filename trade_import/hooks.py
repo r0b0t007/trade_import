@@ -323,6 +323,7 @@ doc_events = {
 	},
 	"Delivery Note": {
 		"validate": "trade_import.client_prices.set_prix_standard",
+		"before_cancel": "trade_import.stock_comptable.before_cancel_delivery_note",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
 	},
 	"Purchase Receipt": {

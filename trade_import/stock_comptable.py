@@ -325,14 +325,18 @@ def _validate_credit_note_from_returned_goods(doc) -> None:
 				),
 				title=_("Retour de marchandise requis"),
 			)
+		if doc.get("_action") == "submit":
+			# two credit notes submitted at once wait for each other on the delivery note line
+			frappe.db.get_value("Delivery Note Item", row.dn_detail, "name", for_update=True)
 		asked[row.dn_detail] = asked.get(row.dn_detail, 0) + abs(flt(row.stock_qty or row.qty))
-		available = _returned_qty(row.dn_detail) - _credited_qty(row.dn_detail, doc.name)
+		creditable, credited = _credit_balance(row.dn_detail, exclude_credit_note=doc.name)
+		available = creditable - credited
 		if flt(asked[row.dn_detail], precision) > flt(available, precision):
 			frappe.throw(
 				_(
 					"Ligne {0} : {1} {2} à créditer, mais {3} seulement est revenu par un bon de "
-					"livraison de retour et n'a pas encore d'avoir. Faites d'abord le retour de la "
-					"marchandise depuis le bon de livraison {4}."
+					"livraison de retour après avoir été facturé, et n'a pas encore d'avoir. Faites "
+					"d'abord le retour de la marchandise depuis le bon de livraison {4}."
 				).format(
 					row.idx,
 					flt(asked[row.dn_detail], precision),
@@ -342,38 +346,82 @@ def _validate_credit_note_from_returned_goods(doc) -> None:
 				),
 				title=_("Retour de marchandise requis"),
 			)
+		# the goods are back where the return put them: the Stock Comptable follows
+		warehouses = _return_warehouses(row.dn_detail)
+		if len(warehouses) > 1:
+			frappe.throw(
+				_(
+					"Ligne {0} : les retours de l'article {1} sont arrivés dans plusieurs entrepôts "
+					"({2}) ; un avoir ne remet la marchandise que dans un seul."
+				).format(row.idx, row.item_code, ", ".join(warehouses)),
+				title=_("Retour de marchandise requis"),
+			)
+		if warehouses:
+			row.warehouse = warehouses[0]
 
 
-def _returned_qty(dn_detail: str) -> float:
-	"""Stock quantity of a delivery note line brought back by submitted delivery note returns."""
-	dn_item, dn = frappe.qb.DocType("Delivery Note Item"), frappe.qb.DocType("Delivery Note")
-	rows = (
-		frappe.qb.from_(dn_item)
-		.join(dn)
-		.on(dn.name == dn_item.parent)
-		.select(dn_item.stock_qty)
-		.where(dn_item.dn_detail == dn_detail)
-		.where(dn.is_return == 1)
-		.where(dn.docstatus == 1)
-	).run(pluck=True)
-	return sum(abs(flt(qty)) for qty in rows)
+def _credit_balance(
+	dn_detail: str, exclude_credit_note: str | None = None, exclude_return: str | None = None
+) -> tuple[float, float]:
+	"""(creditable, credited) stock quantities of a delivery note line. Returns use up first what
+	was delivered and not invoiced, as ERPNext invoices only the rest: only returned units that had
+	been invoiced can be credited. Credited: on other submitted credit notes."""
+	delivered = abs(flt(frappe.db.get_value("Delivery Note Item", dn_detail, "stock_qty")))
+	returned = _line_qty("Delivery Note", dn_detail, is_return=1, exclude=exclude_return)
+	invoiced = _line_qty("Sales Invoice", dn_detail, is_return=0)
+	credited = _line_qty("Sales Invoice", dn_detail, is_return=1, exclude=exclude_credit_note)
+	return max(0.0, returned - max(0.0, delivered - invoiced)), credited
 
 
-def _credited_qty(dn_detail: str, exclude: str | None) -> float:
-	"""Stock quantity of a delivery note line already credited by other submitted credit notes."""
-	si_item, si = frappe.qb.DocType("Sales Invoice Item"), frappe.qb.DocType("Sales Invoice")
+def _line_qty(doctype: str, dn_detail: str, is_return: int, exclude: str | None = None) -> float:
+	"""Stock quantity of the submitted `doctype` rows (returns or not) pointing at a delivery note line."""
+	child, parent = frappe.qb.DocType(f"{doctype} Item"), frappe.qb.DocType(doctype)
 	query = (
-		frappe.qb.from_(si_item)
-		.join(si)
-		.on(si.name == si_item.parent)
-		.select(si_item.stock_qty)
-		.where(si_item.dn_detail == dn_detail)
-		.where(si.is_return == 1)
-		.where(si.docstatus == 1)
+		frappe.qb.from_(child)
+		.join(parent)
+		.on(parent.name == child.parent)
+		.select(child.stock_qty)
+		.where(child.dn_detail == dn_detail)
+		.where(parent.is_return == is_return)
+		.where(parent.docstatus == 1)
 	)
 	if exclude:
-		query = query.where(si.name != exclude)
+		query = query.where(parent.name != exclude)
 	return sum(abs(flt(qty)) for qty in query.run(pluck=True))
+
+
+def _return_warehouses(dn_detail: str) -> list[str]:
+	child, parent = frappe.qb.DocType("Delivery Note Item"), frappe.qb.DocType("Delivery Note")
+	rows = (
+		frappe.qb.from_(child)
+		.join(parent)
+		.on(parent.name == child.parent)
+		.select(child.warehouse)
+		.where(child.dn_detail == dn_detail)
+		.where(parent.is_return == 1)
+		.where(parent.docstatus == 1)
+	).run(pluck=True)
+	return sorted({warehouse for warehouse in rows if warehouse})
+
+
+def before_cancel_delivery_note(doc, method=None) -> None:
+	"""A delivery note return whose goods a credit note put back in the Stock Comptable is not
+	cancelled first: the real stock would drop again while the Stock Comptable stayed up."""
+	if not cint(doc.is_return) or not is_delivery_note_required():
+		return
+	precision = _qty_precision()
+	for row in doc.get("items") or []:
+		if not row.get("dn_detail"):
+			continue
+		creditable, credited = _credit_balance(row.dn_detail, exclude_return=doc.name)
+		if flt(credited, precision) > flt(creditable, precision):
+			frappe.throw(
+				_(
+					"Ligne {0} : un avoir a déjà remis l'article {1} de ce retour dans le stock "
+					"comptable. Annulez d'abord l'avoir."
+				).format(row.idx, row.item_code),
+				title=_("Avoir à annuler d'abord"),
+			)
 
 
 def _returns_stock_of_its_invoice(doc) -> bool:
