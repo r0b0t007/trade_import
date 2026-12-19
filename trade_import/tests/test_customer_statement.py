@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import frappe
 from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
 from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
@@ -35,6 +37,7 @@ class TestCustomerStatement(IntegrationTestCase):
 				}
 			).insert(ignore_permissions=True)
 		self.customer = CUSTOMER
+		customer_statement.sync_print_format_html()  # as after a migration
 		self.today = nowdate()
 
 	def tearDown(self):
@@ -166,15 +169,52 @@ class TestCustomerStatement(IntegrationTestCase):
 
 	def test_permissions(self):
 		self._invoice(100)
-		outsider = make_user("rl-site@example.com", "Website Manager", case=self)
-		with as_user(outsider):
-			self.assertRaises(frappe.PermissionError, customer_statement._check_permission, self.customer)
-		role = "Sales User"
-		seller = make_user("rl-commercial@example.com", role, case=self)
+		check = customer_statement._check_permission
+		# a salesperson reads the client but not the General Ledger's entries
+		seller = make_user("rl-commercial@example.com", "Sales User", case=self)
 		with as_user(seller):
-			customer_statement._check_permission(self.customer)
+			self.assertRaises(frappe.PermissionError, check, self.customer, self.company)
+		role = "Accounts User"
+		accountant = make_user("rl-comptable@example.com", role, case=self)
+		with as_user(accountant):
+			check(self.customer, self.company)
 			with self.change_settings(
 				"Trade Import Settings", {"limiter_commerciaux": 1, "role_commercial_limite": role}
 			):
-				# not on the client's sales team: not their client
-				self.assertRaises(frappe.PermissionError, customer_statement._check_permission, self.customer)
+				# limited to their own clients, and not on this client's sales team
+				self.assertRaises(frappe.PermissionError, check, self.customer, self.company)
+
+	def test_download_as_an_accountant(self):
+		invoice = self._invoice(100)
+		accountant = make_user("rl-comptable@example.com", "Accounts User", case=self)
+		rendered = {}
+
+		def fake_pdf(print_format, html, options, output, pdf_generator):
+			rendered.update(print_format=print_format, html=html, generator=pdf_generator)
+			return b"%PDF-test"
+
+		self.addCleanup(frappe.local.response.clear)
+		with as_user(accountant), patch.object(customer_statement, "get_chrome_pdf", side_effect=fake_pdf):
+			# the ledger is read with the user's own rights: no refusal for an accounting role
+			customer_statement.download_statement(self.customer, self.company, self.today, self.today)
+		self.assertEqual(frappe.local.response.filecontent, b"%PDF-test")
+		self.assertEqual(frappe.local.response.type, "pdf")
+		self.assertEqual(frappe.local.response.filename, f"releve-de-compte-test-rl-client-{self.today}.pdf")
+		self.assertEqual(rendered["generator"], "chrome")
+		self.assertIn(invoice.name, rendered["html"])
+
+	def test_filename_has_nothing_a_header_cannot_carry(self):
+		name = customer_statement.statement_filename("Café" + chr(10) + "Nord / Cie", "2026-12-19")
+		self.assertEqual(name, "releve-de-compte-cafe-nord-cie-2026-12-19.pdf")
+
+	def test_running_balance_when_the_batch_is_categorised_by_voucher(self):
+		"""Chosen on a Process Statement Of Accounts categorised by voucher, the print format still
+		shows one balance that runs from the opening to the closing one."""
+		self._pay(self._invoice(1000), 400)
+		self._invoice(200)
+		html = customer_statement.get_statement_html(
+			self.customer, self.company, self.today, self.today, categorize_by="Categorize by Voucher"
+		)
+		self.assertIn(self._money(800), html)  # closing: 1000 - 400 + 200
+		self.assertEqual(html.count("Solde à la fin de la période"), 1)
+		self.assertEqual(html.count("Total de la période"), 1)

@@ -1,11 +1,9 @@
 // « Relevé de compte » on the client form (trade_import.customer_statement, CHW-390): the
-// client's ledger for a period as a French PDF. Only for the users who may read sales invoices or sales orders.
+// client's ledger for a period as a French PDF. Only for the users who may read the General Ledger's entries.
 
 frappe.ui.form.on("Customer", {
 	refresh(frm) {
-		const sells =
-			frappe.model.can_read("Sales Invoice") || frappe.model.can_read("Sales Order");
-		if (frm.is_new() || !sells) return;
+		if (frm.is_new() || !frappe.model.can_read("GL Entry")) return;
 		frm.add_custom_button(__("Relevé de compte"), () => {
 			frappe.prompt(
 				[

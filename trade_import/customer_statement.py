@@ -10,18 +10,21 @@ Unlike the batch, the button also gives a statement for a period without any ent
 balance is then what the client is told it owes.
 
 Permissions: the user needs to read the client, so a salesperson limited to their own clients
-(trade_import.sales_controls) only gets theirs, and to read Sales Invoices or Sales Orders (ERPNext
-gives a salesperson the orders, not the invoices). The ledger rows are read for that one client
-only, whatever the user's own access to the General Ledger report.
+(trade_import.sales_controls) only gets theirs, the company, and the General Ledger's entries
+(GL Entry: the accounting roles). ERPNext's General Ledger applies the user's own permissions to
+the rows, so the button asks for that right up front instead of ending on a refusal. A salesperson
+without it asks accounting for the statement.
 
 The layout lives in the print format's .html file. Frappe reads that file when it prints a document,
 but ERPNext's statement reads the `html` field of the Print Format record, which a standard print
 format leaves empty: `sync_print_format_html` copies the file into the record after each migration
 and at installation.
 
-PDF: with the generator set on the print format (Chromium); wkhtmltopdf only where a site has no
-other generator.
+PDF: made with Chromium, the generator set on the print format.
 """
+
+import re
+import unicodedata
 
 import frappe
 from erpnext import get_company_currency
@@ -35,12 +38,9 @@ from erpnext.accounts.party import get_party_account_currency
 from erpnext.accounts.report.general_ledger.general_ledger import execute as general_ledger
 from frappe import _
 from frappe.utils import get_first_day, getdate, nowdate
-from frappe.utils.pdf import get_chrome_pdf, get_pdf
-from frappe.utils.print_utils import resolve_pdf_generator
+from frappe.utils.pdf import get_chrome_pdf
 
 PRINT_FORMAT = "Releve de compte client"
-# reading either one makes the user someone who sells to the client or keeps its account
-SELLING_DOCTYPES = ("Sales Invoice", "Sales Order")
 
 
 def sync_print_format_html() -> None:
@@ -91,8 +91,12 @@ def _statement_doc(customer: str, company: str, from_date, to_date):
 	return doc
 
 
-def get_statement_html(customer: str, company: str, from_date, to_date) -> str:
+def get_statement_html(
+	customer: str, company: str, from_date, to_date, categorize_by: str | None = None
+) -> str:
 	doc = _statement_doc(customer, company, getdate(from_date), getdate(to_date))
+	if categorize_by:
+		doc.categorize_by = categorize_by
 	entry = doc.customers[0]
 	currency = get_party_account_currency("Customer", customer, company) or get_company_currency(company)
 	filters = get_common_filters(doc)
@@ -101,10 +105,10 @@ def get_statement_html(customer: str, company: str, from_date, to_date) -> str:
 	return get_html(doc, filters, entry, columns, rows, set_ageing(doc, entry))
 
 
-def _check_permission(customer: str) -> None:
+def _check_permission(customer: str, company: str) -> None:
 	frappe.has_permission("Customer", "read", doc=customer, throw=True)
-	if not any(frappe.has_permission(doctype, "read") for doctype in SELLING_DOCTYPES):
-		raise frappe.PermissionError(_("Vous n'avez pas accès aux ventes de ce client."))
+	frappe.has_permission("Company", "read", doc=company, throw=True)
+	frappe.has_permission("GL Entry", "read", throw=True)
 
 
 def _dates(from_date, to_date) -> tuple:
@@ -124,13 +128,21 @@ def _company(company: str | None) -> str:
 
 def get_statement_pdf(customer: str, company: str, from_date, to_date) -> bytes:
 	html = get_statement_html(customer, company, from_date, to_date)
-	print_format = frappe.get_cached_doc("Print Format", PRINT_FORMAT)
-	options = {"orientation": "Portrait"}
-	if resolve_pdf_generator(print_format) == "chrome":
-		return get_chrome_pdf(
-			print_format=PRINT_FORMAT, html=html, options=options, output=None, pdf_generator="chrome"
-		)
-	return get_pdf(html, options)
+	return get_chrome_pdf(
+		print_format=PRINT_FORMAT,
+		html=html,
+		options={"orientation": "Portrait"},
+		output=None,
+		pdf_generator="chrome",
+	)
+
+
+def statement_filename(customer: str, to_date) -> str:
+	"""ASCII letters, digits and dashes only: Frappe's PDF response mangles accents, and a client id
+	can hold anything, a line break included."""
+	plain = unicodedata.normalize("NFKD", customer).encode("ascii", "ignore").decode()
+	slug = re.sub(r"[^A-Za-z0-9]+", "-", plain).strip("-").lower()[:60] or "client"
+	return f"releve-de-compte-{slug}-{to_date}.pdf"
 
 
 @frappe.whitelist()
@@ -139,9 +151,10 @@ def download_statement(
 ):
 	"""The client's statement as a PDF, from the first day of the year of `to_date` (today) when
 	no start date is given."""
-	_check_permission(customer)
+	company = _company(company)
+	_check_permission(customer, company)
 	from_date, to_date = _dates(from_date, to_date)
-	pdf = get_statement_pdf(customer, _company(company), from_date, to_date)
-	frappe.local.response.filename = _("Relevé de compte {0} {1}.pdf").format(customer, to_date)
+	pdf = get_statement_pdf(customer, company, from_date, to_date)
+	frappe.local.response.filename = statement_filename(customer, to_date)
 	frappe.local.response.filecontent = pdf
 	frappe.local.response.type = "pdf"

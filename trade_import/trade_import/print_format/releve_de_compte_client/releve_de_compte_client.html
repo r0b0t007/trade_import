@@ -9,7 +9,10 @@
 {%- set customer_name = (filters.party_name[0] if filters.party_name else "") or customer -%}
 {%- set meta = frappe.get_meta("Customer") -%}
 {#- General Ledger's own rows, by position: it names them in the user's language, so the name
-    proves nothing. First the opening balance, then the entries, the period's total, the closing. -#}
+    proves nothing. First the opening balance, then the entries, the period's total, the closing.
+    The balance is counted here from the opening one: categorised by voucher, General Ledger adds
+    rows between the entries (left out) and starts its own balance again at each voucher. -#}
+{%- set running = namespace(balance=(data[0].balance or 0) if data else 0) -%}
 {%- macro money(value) -%}{{ frappe.utils.fmt_money(value or 0, currency=currency) }}{%- endmacro -%}
 {%- macro piece(row) -%}
 	{%- if row.voucher_type == "Sales Invoice" -%}
@@ -92,6 +95,7 @@
 		<tbody>
 		{% for row in data %}
 			{% if row.posting_date %}
+			{%- set running.balance = running.balance + (row.debit or 0) - (row.credit or 0) -%}
 			<tr>
 				<td style="white-space: nowrap">{{ frappe.format(row.posting_date, "Date") }}</td>
 				<td>{{ piece(row) }}</td>
@@ -101,7 +105,7 @@
 				</td>
 				<td class="tic-num">{{ money(row.debit) if row.debit else "" }}</td>
 				<td class="tic-num">{{ money(row.credit) if row.credit else "" }}</td>
-				<td class="tic-num">{{ money(row.balance) }}</td>
+				<td class="tic-num">{{ money(running.balance) }}</td>
 			</tr>
 			{% elif loop.first or loop.revindex <= 2 %}
 			{%- set total = loop.revindex == 2 and not loop.first -%}
@@ -113,7 +117,7 @@
 				</td>
 				<td class="tic-num">{{ money(row.debit) if total else "" }}</td>
 				<td class="tic-num">{{ money(row.credit) if total else "" }}</td>
-				<td class="tic-num">{{ "" if total else money(row.balance) }}</td>
+				<td class="tic-num">{{ "" if total else money(running.balance) }}</td>
 			</tr>
 			{% endif %}
 		{% endfor %}
