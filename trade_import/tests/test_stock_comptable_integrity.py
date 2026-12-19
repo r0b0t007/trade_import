@@ -192,6 +192,30 @@ class TestStockComptableIntegrity(IntegrationTestCase):
 			stock_comptable._sales_invoice_movements(doc)
 		self.assertIn("entrepôt", str(caught.exception))
 
+	def test_update_stock_is_refused_on_invoices_and_credit_notes_when_a_bl_is_required(self):
+		def invoice(**values):
+			base = {"is_debit_note": 0, "is_return": 0, "update_stock": 0, "_action": "save"}
+			return frappe._dict(items=[], packed_items=[], **{**base, **values})
+
+		with self.change_settings(SETTINGS, {**ON, "require_delivery_note_before_invoice": 1}):
+			for values in ({"update_stock": 1}, {"update_stock": 1, "is_return": 1}):
+				with self.subTest(**values):
+					with self.assertRaises(frappe.ValidationError) as caught:
+						stock_comptable.validate_sales_invoice(invoice(**values))
+					self.assertIn("retour", str(caught.exception))
+			# a credit note without it, or a debit note, is left to the other checks
+			stock_comptable.validate_sales_invoice(invoice(is_return=1))
+			stock_comptable.validate_sales_invoice(invoice(is_debit_note=1, update_stock=1))
+		with self.change_settings(SETTINGS, {**ON, "require_delivery_note_before_invoice": 0}):
+			stock_comptable.validate_sales_invoice(invoice(update_stock=1, is_return=1))
+
+	def test_the_invoice_form_gets_the_switches_at_each_page_load(self):
+		self.assertIn("trade_import.stock_comptable.extend_bootinfo", frappe.get_hooks("extend_bootinfo"))
+		bootinfo = frappe._dict()
+		with self.change_settings(SETTINGS, {**ON, "require_delivery_note_before_invoice": 1}):
+			stock_comptable.extend_bootinfo(bootinfo)
+		self.assertEqual(bootinfo.trade_import_invoice_stock, {"delivery_note_required": True})
+
 	def test_drop_shipped_row_needs_no_warehouse_and_moves_nothing(self):
 		doc = frappe._dict(items=[self._row(delivered_by_supplier=1)], packed_items=[])
 		self.assertEqual(stock_comptable._sales_invoice_movements(doc), [])

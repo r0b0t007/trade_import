@@ -2,8 +2,10 @@ import importlib.util
 from unittest.mock import patch
 
 import frappe
+from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
 from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
+from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_return as make_delivery_note_return
 from frappe.tests import IntegrationTestCase
 from frappe.utils import flt, getdate, nowdate
 
@@ -234,7 +236,70 @@ class TestStockComptable(IntegrationTestCase):
 			)
 			self.assertRaises(frappe.ValidationError, direct_with_stock.insert)
 
-	def test_credit_note_restores_stock_comptable_only(self):
+	def test_credit_notes_never_update_stock_except_to_undo_their_invoice(self):
+		def invoice(**values):
+			return frappe.get_doc(
+				{
+					"doctype": "Sales Invoice",
+					"company": self.company,
+					"currency": self.currency,
+					"selling_price_list": self.price_list,
+					"customer": self.customer,
+					"posting_date": nowdate(),
+					"items": [
+						{"item_code": self.item_code, "warehouse": self.warehouse, "qty": 3, "rate": 100}
+					],
+					**values,
+				}
+			)
+
+		on = {"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1}
+		# an invoice that moved the stock itself, before the rule
+		with self.change_settings("Trade Import Settings", {**on, "require_delivery_note_before_invoice": 0}):
+			self._receive_stock(10)
+			legacy = invoice(update_stock=1).insert()
+			legacy.submit()
+		self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 7.0)
+		with self.change_settings("Trade Import Settings", on):
+			# a credit note made by hand cannot move goods: they come back through a delivery note return
+			standalone = invoice(is_return=1, update_stock=1)
+			standalone.items[0].qty = -1
+			with self.assertRaises(frappe.ValidationError) as caught:
+				standalone.insert()
+			self.assertIn("retour", str(caught.exception))
+			# its return brings the goods back the same way, not as a mere discount
+			price_only = make_sales_return(legacy.name)
+			price_only.update_stock = 0
+			self._refused(price_only, text="Mettre à jour le stock")
+			credit_note = make_sales_return(legacy.name)
+			self.assertTrue(credit_note.update_stock)
+			credit_note.insert()
+			credit_note.submit()
+		self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 10.0)
+
+	def _returns_warehouse(self):
+		name = frappe.db.get_value(
+			"Warehouse", {"warehouse_name": "_Test SC Retours", "company": self.company}
+		)
+		return name or (
+			frappe.get_doc(
+				{"doctype": "Warehouse", "warehouse_name": "_Test SC Retours", "company": self.company}
+			)
+			.insert(ignore_permissions=True)
+			.name
+		)
+
+	def _refused(self, doc, action="insert", text="retour"):
+		with self.assertRaises(frappe.ValidationError) as caught:
+			getattr(doc, action)()
+		self.assertIn(text, str(caught.exception))
+
+	def test_a_credit_note_is_made_from_the_invoice_once_the_goods_are_back(self):
+		"""The goods come back through a BL return, then the credit note is made from the invoice: it
+		names the invoice, and the Stock Comptable goes up where the goods came back. Before the
+		return, beyond it, or made from the BL return, it is refused; the return is not cancelled
+		before its credit note."""
+		returns = self._returns_warehouse()
 		with self.change_settings(
 			"Trade Import Settings",
 			{"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1},
@@ -248,36 +313,65 @@ class TestStockComptable(IntegrationTestCase):
 			si.insert()
 			si.submit()
 
-			self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 5.0)
+			def credit_note(qty):
+				doc = make_sales_return(si.name)
+				doc.items[0].qty = -qty
+				return doc
+
+			# nothing came back yet
+			self._refused(credit_note(2))
+
+			dn_return = make_delivery_note_return(dn.name)
+			dn_return.items[0].qty = -2
+			dn_return.items[0].warehouse = returns
+			dn_return.insert()
+			dn_return.submit()
+			self.assertEqual(_get_real_stock_qty(self.item_code, returns), 2.0)
+
+			# made from the BL return, it would name no invoice
+			self._refused(make_sales_invoice(dn_return.name))
+			# more than came back
+			self._refused(credit_note(3))
+
+			done = credit_note(2).insert()
+			done.submit()
+			self.assertEqual(done.return_against, si.name)
+			self.assertEqual(done.items[0].warehouse, returns)
 			self.assertEqual(get_stock_comptable_qty(self.item_code, self.warehouse), 5.0)
+			self.assertEqual(get_stock_comptable_qty(self.item_code, returns), 2.0)
+			# those two units have their credit note already
+			self._refused(credit_note(1))
 
-			credit_note = frappe.get_doc(
-				{
-					"doctype": "Sales Invoice",
-					"company": self.company,
-					"currency": self.currency,
-					"selling_price_list": self.price_list,
-					"customer": self.customer,
-					"posting_date": nowdate(),
-					"is_return": 1,
-					"return_against": si.name,
-					"items": [
-						{
-							"item_code": self.item_code,
-							"warehouse": self.warehouse,
-							"qty": -2,
-							"rate": 100,
-							"sales_invoice_item": si.items[0].name,
-							"delivery_note": dn.name,
-							"dn_detail": dn.items[0].name,
-						}
-					],
-				}
-			).insert()
-			credit_note.submit()
+			# the return goes only after its credit note
+			self._refused(frappe.get_doc("Delivery Note", dn_return.name), "cancel", "Annulez d'abord")
+			frappe.get_doc("Sales Invoice", done.name).cancel()
+			frappe.get_doc("Delivery Note", dn_return.name).cancel()
+			self.assertEqual(_get_real_stock_qty(self.item_code, returns), 0.0)
+			self.assertEqual(get_stock_comptable_qty(self.item_code, returns), 0.0)
 
-			self.assertEqual(_get_real_stock_qty(self.item_code, self.warehouse), 5.0)
-			self.assertEqual(get_stock_comptable_qty(self.item_code, self.warehouse), 7.0)
+	def test_goods_returned_before_invoicing_are_not_credited(self):
+		"""Returned the day of delivery, they were never invoiced: ERPNext invoices only the rest,
+		so no credit note can raise the Stock Comptable for them."""
+		with self.change_settings(
+			"Trade Import Settings",
+			{"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1},
+		):
+			self._receive_stock(10)
+			so = self._make_sales_order(5)
+			dn = make_delivery_note(so.name)
+			dn.insert()
+			dn.submit()
+			dn_return = make_delivery_note_return(dn.name)
+			dn_return.items[0].qty = -2
+			dn_return.insert()
+			dn_return.submit()
+			si = make_sales_invoice(dn.name)
+			self.assertEqual(si.items[0].qty, 3)
+			si.insert()
+			si.submit()
+			credit_note = make_sales_return(si.name)
+			credit_note.items[0].qty = -2
+			self._refused(credit_note)
 
 	def test_negative_stock_comptable_blocked_when_disallowed(self):
 		with self.change_settings(
