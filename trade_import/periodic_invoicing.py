@@ -359,7 +359,8 @@ def _company(company: str | None) -> str:
 # ---------------
 
 
-@frappe.whitelist()
+# both create documents: POST only, never from a link
+@frappe.whitelist(methods=["POST"])
 def make_periodic_invoice(
 	customer: str,
 	to_date: str | None = None,
@@ -376,7 +377,7 @@ def make_periodic_invoice(
 	)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def make_periodic_invoices(
 	to_date: str | None = None,
 	company: str | None = None,
