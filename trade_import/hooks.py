@@ -138,10 +138,13 @@ doctype_js = {
 	"Quotation": "public/js/prix_standard.js",
 	"Sales Order": "public/js/prix_standard.js",
 	"Delivery Note": "public/js/prix_standard.js",
-	"Sales Invoice": "public/js/prix_standard.js",
+	# and « Update stock » and the line warehouse, which follow the Stock Comptable switches
+	"Sales Invoice": ["public/js/prix_standard.js", "public/js/sales_invoice.js"],
 	"Customer": "public/js/customer_prices.js",
 	"Item Price": "public/js/item_price.js",
 }
+# The sales invoice form reads the Stock Comptable switches from the session (stock_comptable.boot_session).
+boot_session = "trade_import.stock_comptable.boot_session"
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_kanban_js = {"doctype" : "public/js/doctype_kanban.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}

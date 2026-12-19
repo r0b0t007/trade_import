@@ -245,15 +245,20 @@ def validate_sales_invoice(doc, method=None) -> None:
 
 	if not is_delivery_note_required():
 		return
-	if cint(doc.is_return) or cint(doc.is_debit_note):
+	if cint(doc.is_debit_note):
 		return
-
+	# Goods leave through a delivery note and come back through its return: an invoice or a credit
+	# note that updated the stock as well would move them twice.
 	if cint(doc.update_stock):
 		frappe.throw(
 			_(
-				"La mise à jour directe du stock sur facture est interdite lorsque le bon de livraison est obligatoire."
+				"La mise à jour du stock sur une facture ou un avoir est interdite lorsque le bon de "
+				"livraison est obligatoire : les marchandises sortent par un bon de livraison et "
+				"reviennent par son retour. Décochez « Mettre à jour le stock »."
 			)
 		)
+	if cint(doc.is_return):
+		return
 
 	for row in doc.get("items") or []:
 		if not _is_stock_item(row.item_code):
@@ -269,6 +274,14 @@ def validate_sales_invoice(doc, method=None) -> None:
 			frappe.throw(
 				_("Ligne {0} : le bon de livraison {1} doit être validé.").format(row.idx, row.delivery_note)
 			)
+
+
+def boot_session(bootinfo) -> None:
+	"""The two switches the sales invoice form follows (public/js/sales_invoice.js)."""
+	bootinfo.trade_import_invoice_stock = {
+		"delivery_note_required": is_delivery_note_required(),
+		"stock_comptable": is_stock_comptable_enabled(),
+	}
 
 
 def _no_warehouse_error(row, item_code: str) -> None:
