@@ -3,7 +3,12 @@
 
 frappe.ui.form.on("Customer", {
 	refresh(frm) {
-		if (frm.is_new() || !frappe.model.can_read("GL Entry")) return;
+		// read or select only: a role may print statements without opening the ledger
+		if (
+			frm.is_new() ||
+			!(frappe.model.can_read("GL Entry") || frappe.model.can_select("GL Entry"))
+		)
+			return;
 		frm.add_custom_button(__("Relevé de compte"), () => {
 			frappe.prompt(
 				[

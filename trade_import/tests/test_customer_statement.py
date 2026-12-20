@@ -185,6 +185,29 @@ class TestCustomerStatement(IntegrationTestCase):
 				# limited to their own clients, and not on this client's sales team
 				self.assertRaises(frappe.PermissionError, check, self.customer, self.company)
 
+	def test_select_on_the_ledger_is_enough(self):
+		"""A role that should print statements without opening the ledger gets select only on GL
+		Entry: the statement is made, the ledger itself stays closed."""
+		self._invoice(100)
+		role = "_Test RL Relevé"
+		if not frappe.db.exists("Role", role):
+			frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 1}).insert(
+				ignore_permissions=True
+			)
+		frappe.get_doc(
+			{"doctype": "Custom DocPerm", "parent": "GL Entry", "role": role, "permlevel": 0, "select": 1}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(doctype="GL Entry")
+		# after tearDown's rollback: the cached permissions of GL Entry go back to the standard ones
+		self.addCleanup(frappe.clear_cache, doctype="GL Entry")
+		user = make_user("rl-direction@example.com", "Sales User", role, case=self)
+		with as_user(user):
+			self.assertFalse(frappe.has_permission("GL Entry", "read"))
+			customer_statement._check_permission(self.customer, self.company)
+			self.assertTrue(
+				customer_statement.get_statement_html(self.customer, self.company, None, nowdate())
+			)
+
 	def test_company_the_user_may_not_read_is_refused(self):
 		self._invoice(100)
 		accountant = make_user("rl-comptable@example.com", "Accounts User", case=self)

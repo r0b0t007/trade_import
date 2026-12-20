@@ -12,7 +12,9 @@ balance is then what the client is told it owes.
 Permissions: the user needs to read the client, so a salesperson limited to their own clients
 (trade_import.sales_controls) only gets theirs, the company, and the General Ledger's entries
 (GL Entry: the accounting roles). ERPNext's General Ledger applies the user's own permissions to
-the rows, so the button asks for that right up front instead of ending on a refusal. A salesperson
+the rows, so the button asks for that right up front instead of ending on a refusal. « Select » on
+GL Entry is enough: a role that should print statements without opening the ledger itself (its
+cost of goods sold lines among others) gets select only. A salesperson
 without it asks accounting for the statement. A user whose permissions hide some of the client's
 entries (a cost centre, a project) is refused too: the balance would leave them out while the
 ageing counts them, and the client would get a statement that does not add up.
@@ -114,7 +116,10 @@ def get_statement_html(
 def _check_permission(customer: str, company: str) -> None:
 	frappe.has_permission("Customer", "read", doc=customer, throw=True)
 	frappe.has_permission("Company", "read", doc=company, throw=True)
-	frappe.has_permission("GL Entry", "read", throw=True)
+	if not (frappe.has_permission("GL Entry", "read") or frappe.has_permission("GL Entry", "select")):
+		raise frappe.PermissionError(
+			_("Le relevé de compte demande l'accès au grand livre : demandez-le à la comptabilité.")
+		)
 	if has_gl_entry_restrictions() and _hidden_entries(customer, company):
 		raise frappe.PermissionError(
 			_(
