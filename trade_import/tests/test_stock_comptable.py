@@ -341,8 +341,9 @@ class TestStockComptable(IntegrationTestCase):
 			self.assertEqual(get_stock_comptable_qty(self.item_code, returns), 2.0)
 			# those two units have their credit note already
 			self._refused(credit_note(1))
-			# a line left at 0 would be credited at its full price
-			zero = credit_note(0)
+			# a line left at 0 beside a real one would be credited at its full price
+			zero = credit_note(1)
+			zero.append("items", {**zero.items[0].as_dict(), "name": None, "idx": None, "qty": 0})
 			self._refused(zero, text="à 0")
 
 			# the return goes only after its credit note

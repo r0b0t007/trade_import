@@ -195,7 +195,14 @@ class TestCustomerStatement(IntegrationTestCase):
 				ignore_permissions=True
 			)
 		frappe.get_doc(
-			{"doctype": "Custom DocPerm", "parent": "GL Entry", "role": role, "permlevel": 0, "select": 1}
+			{
+				"doctype": "Custom DocPerm",
+				"parent": "GL Entry",
+				"role": role,
+				"permlevel": 0,
+				"select": 1,
+				"read": 0,
+			}
 		).insert(ignore_permissions=True)
 		frappe.clear_cache(doctype="GL Entry")
 		# after tearDown's rollback: the cached permissions of GL Entry go back to the standard ones
