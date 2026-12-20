@@ -339,9 +339,9 @@ def _validate_credit_note_from_returned_goods(doc) -> None:
 					"d'abord le retour de la marchandise depuis le bon de livraison {4}."
 				).format(
 					row.idx,
-					flt(asked[row.dn_detail], precision),
+					_qty_text(asked[row.dn_detail], precision),
 					row.item_code,
-					flt(max(available, 0), precision),
+					_qty_text(max(available, 0), precision),
 					row.get("delivery_note") or "",
 				),
 				title=_("Retour de marchandise requis"),
@@ -360,28 +360,49 @@ def _validate_credit_note_from_returned_goods(doc) -> None:
 			row.warehouse = warehouses[0]
 
 
+def _qty_text(qty: float, precision: int) -> str:
+	"""A quantity for a message: « 2 », « 2.5 », never « 2.0 »."""
+	return f"{flt(qty, precision):g}"
+
+
 def _credit_balance(
 	dn_detail: str, exclude_credit_note: str | None = None, exclude_return: str | None = None
 ) -> tuple[float, float]:
 	"""(creditable, credited) stock quantities of a delivery note line. Returns use up first what
 	was delivered and not invoiced, as ERPNext invoices only the rest: only returned units that had
-	been invoiced can be credited. Credited: on other submitted credit notes."""
+	been invoiced can be credited. Credited: on other submitted credit notes, made from the
+	invoice or, before this rule, from one of the line's delivery note returns."""
 	delivered = abs(flt(frappe.db.get_value("Delivery Note Item", dn_detail, "stock_qty")))
 	returned = _line_qty("Delivery Note", dn_detail, is_return=1, exclude=exclude_return)
 	invoiced = _line_qty("Sales Invoice", dn_detail, is_return=0)
-	credited = _line_qty("Sales Invoice", dn_detail, is_return=1, exclude=exclude_credit_note)
+	credited = _line_qty(
+		"Sales Invoice", [dn_detail, *_return_rows(dn_detail)], is_return=1, exclude=exclude_credit_note
+	)
 	return max(0.0, returned - max(0.0, delivered - invoiced)), credited
 
 
-def _line_qty(doctype: str, dn_detail: str, is_return: int, exclude: str | None = None) -> float:
-	"""Stock quantity of the submitted `doctype` rows (returns or not) pointing at a delivery note line."""
+def _return_rows(dn_detail: str) -> list[str]:
+	"""The rows of delivery note returns, in any state, that bring a delivery note line back."""
+	child, parent = frappe.qb.DocType("Delivery Note Item"), frappe.qb.DocType("Delivery Note")
+	return (
+		frappe.qb.from_(child)
+		.join(parent)
+		.on(parent.name == child.parent)
+		.select(child.name)
+		.where(child.dn_detail == dn_detail)
+		.where(parent.is_return == 1)
+	).run(pluck=True)
+
+
+def _line_qty(doctype: str, dn_detail: str | list[str], is_return: int, exclude: str | None = None) -> float:
+	"""Stock quantity of the submitted `doctype` rows (returns or not) pointing at delivery note lines."""
 	child, parent = frappe.qb.DocType(f"{doctype} Item"), frappe.qb.DocType(doctype)
 	query = (
 		frappe.qb.from_(child)
 		.join(parent)
 		.on(parent.name == child.parent)
 		.select(child.stock_qty)
-		.where(child.dn_detail == dn_detail)
+		.where(child.dn_detail.isin([dn_detail] if isinstance(dn_detail, str) else dn_detail))
 		.where(parent.is_return == is_return)
 		.where(parent.docstatus == 1)
 	)

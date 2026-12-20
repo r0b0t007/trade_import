@@ -349,6 +349,33 @@ class TestStockComptable(IntegrationTestCase):
 			self.assertEqual(_get_real_stock_qty(self.item_code, returns), 0.0)
 			self.assertEqual(get_stock_comptable_qty(self.item_code, returns), 0.0)
 
+	def test_a_credit_note_made_from_the_return_before_the_rule_counts(self):
+		"""Before the rule, a credit note could be made from the BL return: its units are credited
+		already, so no second credit note from the invoice can raise the Stock Comptable again."""
+		on = {"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1}
+		with self.change_settings("Trade Import Settings", {**on, "require_delivery_note_before_invoice": 0}):
+			self._receive_stock(10)
+			so = self._make_sales_order(5)
+			dn = make_delivery_note(so.name)
+			dn.insert()
+			dn.submit()
+			si = make_sales_invoice(dn.name)
+			si.insert()
+			si.submit()
+			dn_return = make_delivery_note_return(dn.name)
+			dn_return.items[0].qty = -2
+			dn_return.insert()
+			dn_return.submit()
+			from_return = make_sales_invoice(dn_return.name)
+			from_return.insert()
+			from_return.submit()
+		with self.change_settings("Trade Import Settings", on):
+			again = make_sales_return(si.name)
+			again.items[0].qty = -2
+			self._refused(again)
+			# nor can the return be cancelled while that credit note stands
+			self._refused(frappe.get_doc("Delivery Note", dn_return.name), "cancel", "Annulez d'abord")
+
 	def test_goods_returned_before_invoicing_are_not_credited(self):
 		"""Returned the day of delivery, they were never invoiced: ERPNext invoices only the rest,
 		so no credit note can raise the Stock Comptable for them."""
