@@ -342,9 +342,10 @@ class TestStockComptable(IntegrationTestCase):
 			# those two units have their credit note already
 			self._refused(credit_note(1))
 			# a line left at 0 beside a real one would be credited at its full price
-			zero = credit_note(1)
-			zero.append("items", {**zero.items[0].as_dict(), "name": None, "idx": None, "qty": 0})
-			self._refused(zero, text="à 0")
+			with self.change_settings("Selling Settings", {"allow_multiple_items": 1}):
+				zero = credit_note(1)
+				zero.append("items", {**zero.items[0].as_dict(), "name": None, "idx": None, "qty": 0})
+				self._refused(zero, text="à 0")
 
 			# the return goes only after its credit note
 			self._refused(frappe.get_doc("Delivery Note", dn_return.name), "cancel", "Annulez d'abord")

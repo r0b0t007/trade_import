@@ -204,7 +204,13 @@ class TestCustomerStatement(IntegrationTestCase):
 				"read": 0,
 			}
 		).insert(ignore_permissions=True)
+		# the statement reads the client's invoices, as a tenant's sales roles do
+		frappe.get_doc(
+			{"doctype": "Custom DocPerm", "parent": "Sales Invoice", "role": role, "permlevel": 0, "read": 1}
+		).insert(ignore_permissions=True)
 		frappe.clear_cache(doctype="GL Entry")
+		frappe.clear_cache(doctype="Sales Invoice")
+		self.addCleanup(frappe.clear_cache, doctype="Sales Invoice")
 		# after tearDown's rollback: the cached permissions of GL Entry go back to the standard ones
 		self.addCleanup(frappe.clear_cache, doctype="GL Entry")
 		user = make_user("rl-direction@example.com", "Sales User", role, case=self)
