@@ -201,8 +201,10 @@ class TestCustomerStatement(IntegrationTestCase):
 		# after tearDown's rollback: the cached permissions of GL Entry go back to the standard ones
 		self.addCleanup(frappe.clear_cache, doctype="GL Entry")
 		user = make_user("rl-direction@example.com", "Sales User", role, case=self)
+		role_rights = frappe.permissions.get_role_permissions(frappe.get_meta("GL Entry"), user=user)
+		self.assertTrue(role_rights.get("select"))
+		self.assertFalse(role_rights.get("read"))
 		with as_user(user):
-			self.assertFalse(frappe.has_permission("GL Entry", "read"))
 			customer_statement._check_permission(self.customer, self.company)
 			self.assertTrue(
 				customer_statement.get_statement_html(self.customer, self.company, None, nowdate())

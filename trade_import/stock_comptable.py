@@ -293,6 +293,17 @@ def _validate_credit_note_from_returned_goods(doc) -> None:
 	stock_rows = [row for row in doc.get("items") or [] if _is_stock_item(row.item_code)]
 	if not stock_rows:
 		return
+	# ERPNext credits a line at quantity 0 at its full price (a price-only adjustment): on a stock
+	# article it would hand back goods that never came back, out of sight of the Stock Comptable.
+	for row in stock_rows:
+		if not flt(row.qty):
+			frappe.throw(
+				_(
+					"Ligne {0} : l'article {1} est à 0. Sur un avoir, une ligne à 0 est créditée au "
+					"prix plein : supprimez-la. Une remise se fait sur un article hors stock."
+				).format(row.idx, row.item_code),
+				title=_("Ligne à 0 sur un avoir"),
+			)
 	if _returns_stock_of_its_invoice(doc):
 		if not cint(doc.update_stock):
 			frappe.throw(

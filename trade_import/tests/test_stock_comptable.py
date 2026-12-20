@@ -341,6 +341,9 @@ class TestStockComptable(IntegrationTestCase):
 			self.assertEqual(get_stock_comptable_qty(self.item_code, returns), 2.0)
 			# those two units have their credit note already
 			self._refused(credit_note(1))
+			# a line left at 0 would be credited at its full price
+			zero = credit_note(0)
+			self._refused(zero, text="à 0")
 
 			# the return goes only after its credit note
 			self._refused(frappe.get_doc("Delivery Note", dn_return.name), "cancel", "Annulez d'abord")
