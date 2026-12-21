@@ -12,8 +12,12 @@ balance is then what the client is told it owes.
 Permissions: the user needs to read the client, so a salesperson limited to their own clients
 (trade_import.sales_controls) only gets theirs, the company, and the General Ledger's entries
 (GL Entry: the accounting roles). ERPNext's General Ledger applies the user's own permissions to
-the rows, so the button asks for that right up front instead of ending on a refusal. A salesperson
-without it asks accounting for the statement. A user whose permissions hide some of the client's
+the rows, so the button asks for that right up front instead of ending on a refusal. « Select » on
+GL Entry is enough: a role that should print statements without opening the ledger itself (its
+cost of goods sold lines among others) gets select only. The ageing under the balance is
+ERPNext's Accounts Receivable, which lists the Journal Entries with the user's permissions: select
+on Journal Entry is asked for too, for the same reason. A salesperson
+without them asks accounting for the statement. A user whose permissions hide some of the client's
 entries (a cost centre, a project) is refused too: the balance would leave them out while the
 ageing counts them, and the client would get a statement that does not add up.
 
@@ -114,7 +118,13 @@ def get_statement_html(
 def _check_permission(customer: str, company: str) -> None:
 	frappe.has_permission("Customer", "read", doc=customer, throw=True)
 	frappe.has_permission("Company", "read", doc=company, throw=True)
-	frappe.has_permission("GL Entry", "read", throw=True)
+	if not all(_can_list(doctype) for doctype in ("GL Entry", "Journal Entry")):
+		raise frappe.PermissionError(
+			_(
+				"Le relevé de compte demande l'accès au grand livre et aux écritures de journal :"
+				" demandez-le à la comptabilité."
+			)
+		)
 	if has_gl_entry_restrictions() and _hidden_entries(customer, company):
 		raise frappe.PermissionError(
 			_(
@@ -123,6 +133,10 @@ def _check_permission(customer: str, company: str) -> None:
 				" utilisateur de la comptabilité sans cette restriction."
 			)
 		)
+
+
+def _can_list(doctype: str) -> bool:
+	return bool(frappe.has_permission(doctype, "read") or frappe.has_permission(doctype, "select"))
 
 
 def _hidden_entries(customer: str, company: str) -> int:

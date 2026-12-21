@@ -185,6 +185,46 @@ class TestCustomerStatement(IntegrationTestCase):
 				# limited to their own clients, and not on this client's sales team
 				self.assertRaises(frappe.PermissionError, check, self.customer, self.company)
 
+	def test_select_on_the_ledger_is_enough(self):
+		"""A role that should print statements without opening the ledger gets select only on GL
+		Entry: the statement is made, the ledger itself stays closed."""
+		self._invoice(100)
+		role = "_Test RL Relevé"
+		if not frappe.db.exists("Role", role):
+			frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 1}).insert(
+				ignore_permissions=True
+			)
+		# the ageing lists the Journal Entries with the user's permissions: select there too
+		for doctype in ("GL Entry", "Journal Entry"):
+			frappe.get_doc(
+				{
+					"doctype": "Custom DocPerm",
+					"parent": doctype,
+					"role": role,
+					"permlevel": 0,
+					"select": 1,
+					"read": 0,
+				}
+			).insert(ignore_permissions=True)
+			frappe.clear_cache(doctype=doctype)
+			# after tearDown's rollback: the cached permissions go back to the standard ones
+			self.addCleanup(frappe.clear_cache, doctype=doctype)
+		# the statement reads the client's invoices, as a tenant's sales roles do
+		frappe.get_doc(
+			{"doctype": "Custom DocPerm", "parent": "Sales Invoice", "role": role, "permlevel": 0, "read": 1}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(doctype="Sales Invoice")
+		self.addCleanup(frappe.clear_cache, doctype="Sales Invoice")
+		user = make_user("rl-direction@example.com", "Sales User", role, case=self)
+		role_rights = frappe.permissions.get_role_permissions(frappe.get_meta("GL Entry"), user=user)
+		self.assertTrue(role_rights.get("select"))
+		self.assertFalse(role_rights.get("read"))
+		with as_user(user):
+			customer_statement._check_permission(self.customer, self.company)
+			self.assertTrue(
+				customer_statement.get_statement_html(self.customer, self.company, None, nowdate())
+			)
+
 	def test_company_the_user_may_not_read_is_refused(self):
 		self._invoice(100)
 		accountant = make_user("rl-comptable@example.com", "Accounts User", case=self)
