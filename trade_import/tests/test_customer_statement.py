@@ -194,25 +194,27 @@ class TestCustomerStatement(IntegrationTestCase):
 			frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 1}).insert(
 				ignore_permissions=True
 			)
-		frappe.get_doc(
-			{
-				"doctype": "Custom DocPerm",
-				"parent": "GL Entry",
-				"role": role,
-				"permlevel": 0,
-				"select": 1,
-				"read": 0,
-			}
-		).insert(ignore_permissions=True)
+		# the ageing lists the Journal Entries with the user's permissions: select there too
+		for doctype in ("GL Entry", "Journal Entry"):
+			frappe.get_doc(
+				{
+					"doctype": "Custom DocPerm",
+					"parent": doctype,
+					"role": role,
+					"permlevel": 0,
+					"select": 1,
+					"read": 0,
+				}
+			).insert(ignore_permissions=True)
+			frappe.clear_cache(doctype=doctype)
+			# after tearDown's rollback: the cached permissions go back to the standard ones
+			self.addCleanup(frappe.clear_cache, doctype=doctype)
 		# the statement reads the client's invoices, as a tenant's sales roles do
 		frappe.get_doc(
 			{"doctype": "Custom DocPerm", "parent": "Sales Invoice", "role": role, "permlevel": 0, "read": 1}
 		).insert(ignore_permissions=True)
-		frappe.clear_cache(doctype="GL Entry")
 		frappe.clear_cache(doctype="Sales Invoice")
 		self.addCleanup(frappe.clear_cache, doctype="Sales Invoice")
-		# after tearDown's rollback: the cached permissions of GL Entry go back to the standard ones
-		self.addCleanup(frappe.clear_cache, doctype="GL Entry")
 		user = make_user("rl-direction@example.com", "Sales User", role, case=self)
 		role_rights = frappe.permissions.get_role_permissions(frappe.get_meta("GL Entry"), user=user)
 		self.assertTrue(role_rights.get("select"))

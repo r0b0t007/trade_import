@@ -3,12 +3,11 @@
 
 frappe.ui.form.on("Customer", {
 	refresh(frm) {
-		// read or select only: a role may print statements without opening the ledger
-		if (
-			frm.is_new() ||
-			!(frappe.model.can_read("GL Entry") || frappe.model.can_select("GL Entry"))
-		)
-			return;
+		// read or select only: a role may print statements without opening the ledger. The
+		// ageing lists the Journal Entries too (customer_statement._check_permission).
+		const can_list = (doctype) =>
+			frappe.model.can_read(doctype) || frappe.model.can_select(doctype);
+		if (frm.is_new() || !can_list("GL Entry") || !can_list("Journal Entry")) return;
 		frm.add_custom_button(__("Relevé de compte"), () => {
 			frappe.prompt(
 				[
