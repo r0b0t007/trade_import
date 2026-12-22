@@ -47,7 +47,7 @@ from erpnext.accounts.party import get_party_account_currency
 from erpnext.accounts.report.general_ledger.general_ledger import execute as general_ledger
 from erpnext.accounts.report.utils import has_gl_entry_restrictions
 from frappe import _
-from frappe.utils import get_first_day, getdate, nowdate
+from frappe.utils import escape_html, get_first_day, getdate, nowdate
 from frappe.utils.pdf import get_chrome_pdf
 
 PRINT_FORMAT = "Releve de compte client"
@@ -89,8 +89,6 @@ def _statement_doc(customer: str, company: str, from_date, to_date):
 			"letter_head": frappe.db.get_value("Letter Head", {"is_default": 1, "disabled": 0}, "name"),
 		}
 	)
-	# never saved, so never named: a letter head that prints the document's name gets the client
-	doc.name = customer
 	doc.append(
 		"customers",
 		{
@@ -112,7 +110,25 @@ def get_statement_html(
 	filters = get_common_filters(doc)
 	filters.update(get_gl_filters(doc, entry, frappe.db.get_value("Customer", customer, "tax_id"), currency))
 	columns, rows = general_ledger(filters)[:2]
-	return get_html(doc, filters, entry, columns, rows, set_ageing(doc, entry))
+	ageing = set_ageing(doc, entry)
+	return get_html(_for_letter_head(doc), filters, entry, columns, rows, ageing)
+
+
+def _for_letter_head(doc):
+	"""ERPNext renders the letter head with the statement as `doc`. A letter head that names the
+	document it heads (ERPNext's own prints `{{ doc.doctype }}` and `{{ doc.name }}`) would print
+	« Process Statement Of Accounts », in English, as the title. A plain copy whose type reads
+	« Relevé de compte » and whose name is the client's: `get_html` only reads settings off it
+	(report, print format, letter head, ageing, terms).
+
+	For a tenant's own letter head: `doc.doctype` and `doc.name` are display text, already escaped
+	(Frappe's templates do not escape), so do not pipe them through `e` again; look the client up
+	with `doc.customers[0].customer`, not `doc.name`."""
+	copy = doc.as_dict()
+	row = doc.customers[0]
+	copy.doctype = escape_html(_("Relevé de compte"))
+	copy.name = escape_html(row.customer_name or row.customer)
+	return copy
 
 
 def _check_permission(customer: str, company: str) -> None:
