@@ -110,6 +110,30 @@ class TestCustomerStatement(IntegrationTestCase):
 		for text in ("STATEMENT OF ACCOUNTS", "Opening", "Closing (Opening + Total)", "Sales Invoice"):
 			self.assertNotIn(text, html)
 
+	def test_a_letter_head_that_names_the_document_titles_it_releve_de_compte(self):
+		"""ERPNext's default letter head prints `{{ doc.doctype }}` and `{{ doc.name }}`, unescaped:
+		the statement is titled in French with the client's name, escaped, not « Process Statement
+		Of Accounts » and the client's ID."""
+		# the new default is cached outside the database: cleared after tearDown's rollback
+		self.addCleanup(frappe.clear_cache)
+		frappe.db.set_value("Letter Head", {"is_default": 1}, "is_default", 0)
+		frappe.get_doc(
+			{
+				"doctype": "Letter Head",
+				"letter_head_name": "_Test LH Relevé",
+				"is_default": 1,
+				"content": '<div class="lh-title">{{ doc.doctype }} · {{ doc.name }}</div>',
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.set_value("Customer", self.customer, "customer_name", "<b>Client</b> & Cie")
+		self._invoice(100)
+		html = self._html()
+		self.assertIn(
+			'<div class="lh-title">Relevé de compte · &lt;b&gt;Client&lt;/b&gt; &amp; Cie</div>', html
+		)
+		self.assertNotIn("&amp;amp;", html)
+		self.assertNotIn("Process Statement Of Accounts", html)
+
 	def test_summary_rows_do_not_depend_on_the_language(self):
 		"""General Ledger names its opening, total and closing rows in the user's language."""
 		self._invoice(1000)
