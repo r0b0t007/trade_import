@@ -456,6 +456,50 @@ def before_cancel_delivery_note(doc, method=None) -> None:
 			)
 
 
+def before_submit_delivery_note(doc, method=None) -> None:
+	"""The returns of one delivery note line all land in one warehouse: its credit note puts the
+	goods back in the Stock Comptable of a single warehouse (_validate_credit_note_from_returned_goods)
+	and would otherwise be refused for the whole line.
+
+	The delivery note lines are locked first, and the earlier returns read with a locking read:
+	two returns of a line validated at the same moment wait for each other, and the second sees
+	the first."""
+	if not cint(doc.is_return) or not is_delivery_note_required():
+		return
+	rows = [row for row in doc.get("items") or [] if row.get("dn_detail") and _is_stock_item(row.item_code)]
+	if not rows:
+		return
+	dn_details = sorted({row.dn_detail for row in rows})
+	child, parent = frappe.qb.DocType("Delivery Note Item"), frappe.qb.DocType("Delivery Note")
+	(frappe.qb.from_(child).select(child.name).where(child.name.isin(dn_details)).for_update()).run()
+	earlier: dict[str, set] = {}
+	for dn_detail, warehouse in (
+		frappe.qb.from_(child)
+		.join(parent)
+		.on(parent.name == child.parent)
+		.select(child.dn_detail, child.warehouse)
+		.where(child.dn_detail.isin(dn_details))
+		.where(parent.is_return == 1)
+		.where(parent.docstatus == 1)
+		.where(parent.name != doc.name)
+		.for_update()
+	).run():
+		if warehouse:
+			earlier.setdefault(dn_detail, set()).add(warehouse)
+	for row in rows:
+		# the rows of this return count too, when a line comes twice
+		warehouses = sorted(earlier.setdefault(row.dn_detail, set()))
+		earlier[row.dn_detail].add(row.warehouse)
+		if warehouses and row.warehouse not in warehouses:
+			frappe.throw(
+				_(
+					"Ligne {0} : les retours précédents de l'article {1} sont arrivés dans {2}. "
+					"Retournez-le dans le même entrepôt : son avoir ne remet la marchandise que dans un seul."
+				).format(row.idx, row.item_code, ", ".join(warehouses)),
+				title=_("Entrepôt de retour"),
+			)
+
+
 def _returns_stock_of_its_invoice(doc) -> bool:
 	return bool(
 		cint(doc.is_return)
