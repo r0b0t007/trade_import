@@ -149,6 +149,8 @@ doctype_js = {
 		"public/js/customer_prices.js",
 		"public/js/customer_periodic_invoicing.js",
 		"public/js/customer_statement.js",
+		# CHW-393: one client's returns from several delivery notes (trade_import.multi_return)
+		"public/js/customer_multi_return.js",
 	],
 	"Item Price": "public/js/item_price.js",
 }

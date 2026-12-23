@@ -1,0 +1,243 @@
+import frappe
+from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return as make_credit_note
+from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
+from frappe.tests import IntegrationTestCase
+from frappe.utils import flt, nowdate
+
+from trade_import import multi_return
+from trade_import.stock_comptable import get_stock_comptable_qty
+from trade_import.tests.test_stock_comptable import _allow_invoice_cancellation
+from trade_import.tests.utils import _ensure_test_master_data, as_user, make_user
+
+SECOND_ITEM = "_Test MR Item 2"
+OTHER_CUSTOMER = "_Test MR Autre Client"
+
+
+class TestMultiReturn(IntegrationTestCase):
+	def setUp(self):
+		super().setUp()
+		_allow_invoice_cancellation(self)
+		(
+			self.company,
+			self.currency,
+			self.price_list,
+			self.warehouse,
+			self.item_code,
+			self.customer,
+		) = _ensure_test_master_data()
+		self.second_item = self._second_item()
+		self._receive_stock({self.item_code: 100, self.second_item: 100})
+
+	def tearDown(self):
+		frappe.db.rollback()
+		frappe.clear_messages()
+		super().tearDown()
+
+	def _second_item(self) -> str:
+		if not frappe.db.exists("Item", SECOND_ITEM):
+			source = frappe.db.get_value("Item", self.item_code, ["item_group", "stock_uom"], as_dict=True)
+			frappe.get_doc(
+				{
+					"doctype": "Item",
+					"item_code": SECOND_ITEM,
+					"item_name": SECOND_ITEM,
+					"item_group": source.item_group,
+					"stock_uom": source.stock_uom,
+					"is_stock_item": 1,
+				}
+			).insert(ignore_permissions=True)
+		return SECOND_ITEM
+
+	def _other_customer(self) -> str:
+		if not frappe.db.exists("Customer", OTHER_CUSTOMER):
+			source = frappe.db.get_value(
+				"Customer", self.customer, ["customer_group", "territory"], as_dict=True
+			)
+			frappe.get_doc(
+				{
+					"doctype": "Customer",
+					"customer_name": OTHER_CUSTOMER,
+					"customer_type": "Company",
+					"customer_group": source.customer_group,
+					"territory": source.territory,
+				}
+			).insert(ignore_permissions=True)
+		return OTHER_CUSTOMER
+
+	def _receive_stock(self, quantities: dict):
+		entry = frappe.get_doc(
+			{
+				"doctype": "Stock Entry",
+				"stock_entry_type": "Material Receipt",
+				"company": self.company,
+				"posting_date": nowdate(),
+				"items": [
+					{"item_code": item, "t_warehouse": self.warehouse, "qty": qty, "basic_rate": 50}
+					for item, qty in quantities.items()
+				],
+			}
+		).insert()
+		entry.submit()
+
+	def _deliver(self, lines: dict, customer: str | None = None, **header):
+		note = frappe.get_doc(
+			{
+				"doctype": "Delivery Note",
+				"company": self.company,
+				"customer": customer or self.customer,
+				"currency": self.currency,
+				"selling_price_list": self.price_list,
+				"posting_date": nowdate(),
+				"items": [
+					{"item_code": item, "qty": qty, "rate": 100, "warehouse": self.warehouse}
+					for item, qty in lines.items()
+				],
+				**header,
+			}
+		).insert()
+		note.submit()
+		return note
+
+	def _line(self, note, item_code: str) -> str:
+		return next(row.name for row in note.items if row.item_code == item_code)
+
+	def _lines(self, customer: str | None = None) -> dict:
+		return {
+			line.dn_detail: line
+			for line in multi_return.get_returnable_lines(customer or self.customer, self.company)
+		}
+
+	def _return(self, *lines, customer: str | None = None):
+		return multi_return.make_returns(
+			customer or self.customer,
+			[{"dn_detail": dn_detail, "qty": qty} for dn_detail, qty in lines],
+			company=self.company,
+		)
+
+	def test_some_products_of_each_delivery_note_come_back_in_one_go(self):
+		first = self._deliver({self.item_code: 5, self.second_item: 3})
+		second = self._deliver({self.item_code: 4, self.second_item: 6})
+
+		lines = self._lines()
+		for note in (first, second):
+			for row in note.items:
+				self.assertEqual(lines[row.name].returnable, flt(row.qty))
+
+		result = self._return(
+			(self._line(first, self.item_code), 2),
+			(self._line(second, self.second_item), 1),
+		)
+
+		self.assertTrue(result.submitted)
+		self.assertEqual(len(result.returns), 2)
+		returns = {
+			frappe.db.get_value("Delivery Note", name, "return_against"): name for name in result.returns
+		}
+		self.assertEqual(set(returns), {first.name, second.name})
+		for note, item, qty in ((first, self.item_code, 2), (second, self.second_item, 1)):
+			doc = frappe.get_doc("Delivery Note", returns[note.name])
+			self.assertEqual(doc.docstatus, 1)
+			self.assertEqual(doc.is_return, 1)
+			self.assertEqual(doc.customer, self.customer)
+			self.assertEqual([(row.item_code, flt(row.qty)) for row in doc.items], [(item, -qty)])
+			self.assertEqual(doc.items[0].dn_detail, self._line(note, item))
+
+		# what is left to return follows
+		lines = self._lines()
+		self.assertEqual(lines[self._line(first, self.item_code)].returnable, 3)
+		self.assertEqual(lines[self._line(second, self.second_item)].returnable, 5)
+		self.assertEqual(lines[self._line(first, self.second_item)].returnable, 3)
+
+	def test_more_than_can_come_back_is_refused_and_nothing_is_made(self):
+		first = self._deliver({self.item_code: 5})
+		second = self._deliver({self.item_code: 2})
+		before = frappe.db.count("Delivery Note", {"is_return": 1})
+
+		with self.assertRaisesRegex(frappe.ValidationError, "seulement peut encore revenir"):
+			self._return((self._line(first, self.item_code), 1), (self._line(second, self.item_code), 3))
+		self.assertEqual(frappe.db.count("Delivery Note", {"is_return": 1}), before)
+
+		# a line given twice counts once with both quantities
+		with self.assertRaisesRegex(frappe.ValidationError, "seulement peut encore revenir"):
+			self._return((self._line(second, self.item_code), 1), (self._line(second, self.item_code), 2))
+
+	def test_no_quantity_and_negative_quantities_are_refused(self):
+		note = self._deliver({self.item_code: 5})
+		with self.assertRaisesRegex(frappe.ValidationError, "au moins une ligne"):
+			self._return((self._line(note, self.item_code), 0))
+		with self.assertRaisesRegex(frappe.ValidationError, "négative"):
+			self._return((self._line(note, self.item_code), -1))
+
+	def test_a_line_of_another_client_is_refused(self):
+		other = self._deliver({self.item_code: 5}, customer=self._other_customer())
+		self.assertNotIn(self._line(other, self.item_code), self._lines())
+		with self.assertRaisesRegex(frappe.ValidationError, "ce client"):
+			self._return((self._line(other, self.item_code), 1))
+
+	def test_a_fully_returned_line_is_no_longer_listed(self):
+		note = self._deliver({self.item_code: 2, self.second_item: 1})
+		self._return((self._line(note, self.item_code), 2))
+		lines = self._lines()
+		self.assertNotIn(self._line(note, self.item_code), lines)
+		self.assertIn(self._line(note, self.second_item), lines)
+
+	def test_fixed_charges_stay_off_and_a_fixed_discount_follows_the_goods(self):
+		account = frappe.db.get_value(
+			"Account", {"company": self.company, "is_group": 0, "root_type": "Income"}, "name"
+		)
+		note = self._deliver(
+			{self.item_code: 4, self.second_item: 6},
+			taxes=[
+				{
+					"charge_type": "Actual",
+					"account_head": account,
+					"description": "Transport",
+					"tax_amount": 50,
+				}
+			],
+			apply_discount_on="Net Total",
+			discount_amount=100,
+		)
+		self.assertEqual(flt(note.total), 1000)
+
+		result = self._return((self._line(note, self.item_code), 2))
+		doc = frappe.get_doc("Delivery Note", result.returns[0])
+		self.assertFalse([tax for tax in doc.taxes if tax.charge_type == "Actual"])
+		# 200 of the 1000 delivered come back: a fifth of the discount
+		self.assertEqual(flt(doc.discount_amount), -20)
+		self.assertEqual(flt(doc.grand_total), -180)
+
+	def test_a_user_who_cannot_make_delivery_notes_is_refused(self):
+		note = self._deliver({self.item_code: 5})
+		user = make_user("_test_mr_no_dn@example.com", "Purchase User", case=self)
+		with as_user(user), self.assertRaises(frappe.PermissionError):
+			multi_return.get_returnable_lines(self.customer, self.company)
+		with as_user(user), self.assertRaises(frappe.PermissionError):
+			self._return((self._line(note, self.item_code), 1))
+
+	def test_the_credit_note_from_the_invoice_finds_the_goods_that_came_back(self):
+		with self.change_settings(
+			"Trade Import Settings",
+			{"enable_stock_comptable": 1, "require_delivery_note_before_invoice": 1},
+		):
+			# the Stock Comptable counts the receipts made while it is on
+			self._receive_stock({self.item_code: 10})
+			first = self._deliver({self.item_code: 5})
+			second = self._deliver({self.item_code: 3})
+			invoices = []
+			for note in (first, second):
+				invoice = make_sales_invoice(note.name)
+				invoice.insert()
+				invoice.submit()
+				invoices.append(invoice)
+			before = get_stock_comptable_qty(self.item_code, self.warehouse)
+
+			self._return((self._line(first, self.item_code), 2), (self._line(second, self.item_code), 1))
+
+			for invoice, qty in zip(invoices, (2, 1), strict=True):
+				credit = make_credit_note(invoice.name)
+				credit.items[0].qty = -qty
+				credit.insert()
+				credit.submit()
+				self.assertEqual(credit.return_against, invoice.name)
+			self.assertEqual(get_stock_comptable_qty(self.item_code, self.warehouse), before + 3)
