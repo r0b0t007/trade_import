@@ -337,6 +337,8 @@ doc_events = {
 	},
 	"Delivery Note": {
 		"validate": "trade_import.client_prices.set_prix_standard",
+		# CHW-393: the returns of a line land in one warehouse, as its credit note needs
+		"before_submit": "trade_import.stock_comptable.before_submit_delivery_note",
 		"before_cancel": "trade_import.stock_comptable.before_cancel_delivery_note",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
 	},
