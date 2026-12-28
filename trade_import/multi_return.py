@@ -184,8 +184,10 @@ def _lines(notes: dict, lock: bool = False) -> tuple[list[frappe._dict], dict[st
 		"Delivery Note Item",
 		filters={"parent": ("in", list(notes)), "parenttype": "Delivery Note"},
 		fields=["name", "parent", "idx", "item_code", "item_name", "qty", "uom", "conversion_factor"],
-		order_by="idx asc",
 	)
+	# grouped by delivery note, in the order of `notes` (newest first), then line by line
+	order = {name: i for i, name in enumerate(notes)}
+	rows.sort(key=lambda row: (order[row.parent], row.idx))
 	returned: dict[str, float] = {}
 	warehouses: dict[str, dict[int, set]] = {}
 	discounts: dict[str, dict[str, float]] = {}

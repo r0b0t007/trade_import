@@ -250,6 +250,15 @@ class TestMultiReturn(IntegrationTestCase):
 			with self.assertRaisesRegex(frappe.ValidationError, "lot ou numéro de série"):
 				self._return((self._line(note, self.item_code), 1))
 
+	def test_lines_are_grouped_by_delivery_note_newest_first(self):
+		older = self._deliver({self.item_code: 1, self.second_item: 1})
+		newer = self._deliver({self.item_code: 1, self.second_item: 1})
+		result = multi_return.get_returnable_lines(self.customer, self.company)
+		mine = [
+			line["dn_detail"] for line in result["lines"] if line["delivery_note"] in (older.name, newer.name)
+		]
+		self.assertEqual(mine, [row.name for row in newer.items] + [row.name for row in older.items])
+
 	def test_quantities_are_in_the_unit_of_the_line(self):
 		carton = self._carton()
 		note = self._deliver(
@@ -272,6 +281,8 @@ class TestMultiReturn(IntegrationTestCase):
 		by_hand = make_sales_return(note.name)
 		by_hand.items[0].uom = frappe.db.get_value("Item", self.second_item, "stock_uom")
 		by_hand.items[0].conversion_factor = 1
+		# the unit price: newer ERPNext checks the return's rate per stock unit
+		by_hand.items[0].rate = 100
 		by_hand.items[0].qty = -6
 		by_hand.insert()
 		by_hand.submit()
