@@ -149,6 +149,8 @@ doctype_js = {
 		"public/js/customer_prices.js",
 		"public/js/customer_periodic_invoicing.js",
 		"public/js/customer_statement.js",
+		# CHW-393: one client's returns from several delivery notes (trade_import.multi_return)
+		"public/js/customer_multi_return.js",
 	],
 	"Item Price": "public/js/item_price.js",
 }
@@ -335,6 +337,8 @@ doc_events = {
 	},
 	"Delivery Note": {
 		"validate": "trade_import.client_prices.set_prix_standard",
+		# CHW-393: the returns of a line land in one warehouse, as its credit note needs
+		"before_submit": "trade_import.stock_comptable.before_submit_delivery_note",
 		"before_cancel": "trade_import.stock_comptable.before_cancel_delivery_note",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
 	},
