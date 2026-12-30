@@ -168,7 +168,7 @@
   },
   {
    "default": "0",
-   "description": "Les devis, commandes, bons de livraison et factures de vente portent toujours le modèle de taxes de vente par défaut de la société, avec ses lignes de taxe. Le serveur l'ajoute à l'enregistrement quand un document n'a pas de taxes (import, création automatique) et le remet quand un utilisateur sans le rôle ci-dessous l'a changé ; le formulaire le lui montre en lecture seule. Un retour fait depuis un document garde les taxes de ce document.",
+   "description": "Les devis, commandes, bons de livraison et factures de vente portent toujours le modèle de taxes de vente par défaut de la société, avec ses lignes de taxe. Le serveur l'ajoute à l'enregistrement quand un document n'a pas de taxes (import, création automatique). Un utilisateur sans le rôle ci-dessous ne peut pas enregistrer une autre TVA ; le formulaire la lui montre en lecture seule. Un retour, un document modifié (amendé) ou fait depuis un autre (commande depuis un devis, bon de livraison, facture) garde la TVA de ce document. Les frais fixes (transport, autres frais) sont refusés : ils ne portent pas de TVA, ils se facturent en ligne d'article (article de service).",
    "fieldname": "tva_ventes_par_defaut",
    "fieldtype": "Check",
    "label": "Toujours appliquer la TVA par défaut sur les ventes",
@@ -200,7 +200,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-30 12:00:00",
+ "modified": "2026-12-30 18:00:00",
  "modified_by": "Administrator",
  "module": "Trade Import",
  "name": "Trade Import Settings",
