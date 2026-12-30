@@ -139,12 +139,13 @@ fixtures = [
 # Periodic invoicing (trade_import.periodic_invoicing): « Facturer les BL » on the client form and,
 # for every « Périodique » client at once, on the list of sales invoices.
 # Client statement (trade_import.customer_statement): « Relevé de compte » on the client form.
+# TVA des ventes (trade_import.sales_tax): the tax template and rows read-only to who may not change them.
 doctype_js = {
-	"Quotation": "public/js/prix_standard.js",
-	"Sales Order": "public/js/prix_standard.js",
-	"Delivery Note": "public/js/prix_standard.js",
+	"Quotation": ["public/js/prix_standard.js", "public/js/tva_ventes.js"],
+	"Sales Order": ["public/js/prix_standard.js", "public/js/tva_ventes.js"],
+	"Delivery Note": ["public/js/prix_standard.js", "public/js/tva_ventes.js"],
 	# and « Update stock », which follows the delivery note rule
-	"Sales Invoice": ["public/js/prix_standard.js", "public/js/sales_invoice.js"],
+	"Sales Invoice": ["public/js/prix_standard.js", "public/js/tva_ventes.js", "public/js/sales_invoice.js"],
 	"Customer": [
 		"public/js/customer_prices.js",
 		"public/js/customer_periodic_invoicing.js",
@@ -153,8 +154,12 @@ doctype_js = {
 	"Item Price": "public/js/item_price.js",
 }
 # The sales invoice form reads the delivery note rule at each page load
-# (stock_comptable.extend_bootinfo).
-extend_bootinfo = "trade_import.stock_comptable.extend_bootinfo"
+# (stock_comptable.extend_bootinfo); the four sales forms whether the TVA is read-only to the user
+# (sales_tax.extend_bootinfo).
+extend_bootinfo = [
+	"trade_import.stock_comptable.extend_bootinfo",
+	"trade_import.sales_tax.extend_bootinfo",
+]
 doctype_list_js = {"Sales Invoice": "public/js/sales_invoice_list.js"}
 # doctype_kanban_js = {"doctype" : "public/js/doctype_kanban.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
@@ -324,6 +329,7 @@ doc_events = {
 		"on_update": "trade_import.foreign_payables.company_on_update",
 	},
 	"Sales Invoice": {
+		"before_validate": "trade_import.sales_tax.apply_default_sales_tax",
 		"validate": [
 			"trade_import.stock_comptable.validate_sales_invoice",
 			"trade_import.client_prices.set_prix_standard",
@@ -334,6 +340,7 @@ doc_events = {
 		"before_submit": "trade_import.sales_controls.check_price_list_approval",
 	},
 	"Delivery Note": {
+		"before_validate": "trade_import.sales_tax.apply_default_sales_tax",
 		"validate": "trade_import.client_prices.set_prix_standard",
 		"before_cancel": "trade_import.stock_comptable.before_cancel_delivery_note",
 		"on_cancel": "trade_import.stock_comptable.on_cancel_delivery_note",
@@ -398,11 +405,14 @@ doc_events = {
 		"on_cancel": "trade_import.stock_comptable.on_cancel_stock_voucher",
 	},
 	# Selling below the price list: only the role set in Trade Import Settings submits.
+	# TVA des ventes: the default sales tax template on quotes, orders, delivery notes and invoices.
 	"Quotation": {
+		"before_validate": "trade_import.sales_tax.apply_default_sales_tax",
 		"validate": "trade_import.client_prices.set_prix_standard",
 		"before_submit": "trade_import.sales_controls.check_price_list_approval",
 	},
 	"Sales Order": {
+		"before_validate": "trade_import.sales_tax.apply_default_sales_tax",
 		"validate": "trade_import.client_prices.set_prix_standard",
 		"before_submit": "trade_import.sales_controls.check_price_list_approval",
 	},

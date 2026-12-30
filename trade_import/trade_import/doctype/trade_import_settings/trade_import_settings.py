@@ -33,7 +33,12 @@ class TradeImportSettings(Document):
 		a reference list that is not an enabled selling list."""
 		from frappe.permissions import AUTOMATIC_ROLES
 
-		for fieldname in ("role_vente_sous_prix_liste", "role_commercial_limite", "role_prix_standard"):
+		for fieldname in (
+			"role_vente_sous_prix_liste",
+			"role_commercial_limite",
+			"role_prix_standard",
+			"role_modifier_tva_ventes",
+		):
 			role = self.get(fieldname)
 			if role and role in AUTOMATIC_ROLES:
 				frappe.throw(
